@@ -118,3 +118,15 @@
 .ru-cloud-object-section .ru-cloud-btn{margin:4px 5px 4px 0}
 .ru-local-object-shade{position:fixed;inset:0;z-index:39;display:grid;place-items:center;padding:18px;background:#103c3977}
 .ru-local-object-shade #inspector{position:relative!important;inset:auto!important;width:min(900px,100%)!important;height:min(840px,calc(100vh - 36px));display:block!important;overflow:auto;border:1px solid #d1e4e7;border-radius:18px;box-shadow:0 20px 60px #103c3966}
+
+/* Shared map uses the exact native marker geometry and cluster renderer styling. */
+.ru-cloud-pins{position:absolute;inset:0;pointer-events:none;z-index:7}
+.ru-cloud-pins[hidden],.ru-cloud-map-controls[hidden],.ru-cloud-map-controls select[hidden]{display:none!important}
+.ru-cloud-pins .marker{pointer-events:auto}
+.ru-cloud-shared-mode #mapMarkers{visibility:hidden;pointer-events:none}
+.ru-cloud-shared-mode #mapMarkers .marker{pointer-events:none}
+.ru-cloud-shared-mode #mapEmpty{display:none!important}
+.ru-cloud-map-controls{display:flex;align-items:center;flex-wrap:wrap;gap:5px}
+.ru-cloud-map-controls select{max-width:180px;border:1px solid #d1e4e7;border-radius:9px;background:#fff;color:#173f46;padding:7px;font:600 12px "Segoe UI",sans-serif}
+.ru-cloud-sync-status{font:600 11px "Segoe UI",sans-serif;color:#0d7765}
+.ru-cloud-sync-status.is-error{color:#a5322c}
