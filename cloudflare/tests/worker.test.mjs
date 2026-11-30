@@ -87,7 +87,7 @@ test("manager object list is filtered in SQL, not only UI", async () => {
   const query = db.calls.find(c => c.sql?.startsWith("SELECT o.*,COALESCE(c.stage"));
   assert.ok(query);
   assert.match(query.sql, /EXISTS \(SELECT 1 FROM object_access/);
-  assert.deepEqual(query.args.slice(1), ["manager", managerId, managerId]);
+  assert.deepEqual(query.args.slice(2), ["manager", managerId, managerId]);
 });
 test("read-only assignment cannot edit", async () => {
   const db = mockDb(undefined, { visibleObject: { id: validId, status: "assigned", created_by: "someone-else", title: "Об'єкт", lat: 49.8, lon: 24, revision: 1 }, canEdit: { can_edit: 0 } });
@@ -249,4 +249,33 @@ test("automatic import refuses invalid GPS or alias payload",async()=>{
  const r=await jsonResponse(makeRequest("/v1/import-visit","POST",{id:managerId,objectId:validId,title:"Test site",lat:999,lon:24.03,visitDate:"2026-11-30"},bearer),db);
  assert.equal(r.status,400);
  assert.ok(!db.calls.some(x=>x.sql?.startsWith("INSERT INTO objects")));
+});
+
+test("import repeat and manager ownership are durable in real SQLite",async()=>{
+ const {DatabaseSync}=await import("node:sqlite");
+ const {readFileSync}=await import("node:fs");
+ const sql=new DatabaseSync(":memory:");
+ sql.exec(readFileSync(new URL("../schema.sql",import.meta.url),"utf8"));
+ sql.exec("PRAGMA foreign_keys=ON");
+ const admin="b45d5ff2-d75b-46c2-aad3-253720c16382";
+ const other="c45d5ff2-d75b-46c2-aad3-253720c16382";
+ const when="2026-11-30T10:00:00.000Z";
+ for(const [id,name,role] of [[managerId,"Manager","manager"],[admin,"Admin","admin"],[other,"Other","manager"]])sql.prepare("INSERT INTO users(id,display_name,role,created_at) VALUES(?,?,?,?)").run(id,name,role,when);
+ let actor={id:managerId,display_name:"Manager",role:"manager"};
+ const db={prepare(query){const item={query,params:[],bind(...params){item.params=params;return item},async first(){if(query.includes("FROM api_tokens"))return actor;return sql.prepare(query).get(...item.params)||null},async all(){return{results:sql.prepare(query).all(...item.params)}},async run(){const result=sql.prepare(query).run(...item.params);return{meta:{changes:result.changes}}}};return item},async batch(items){sql.exec("BEGIN");try{const out=[];for(const item of items)out.push(await item.run());sql.exec("COMMIT");return out}catch(e){sql.exec("ROLLBACK");throw e}}};
+ const first={id:"d45d5ff2-d75b-46c2-aad3-253720c16382",objectId:validId,title:"House 12",lat:49.84,lon:24.03,visitDate:"2026-11-29"};
+ const send=data=>jsonResponse(makeRequest("/v1/import-visit","POST",data,bearer),db);
+ assert.equal((await send(first)).status,201);
+ assert.equal((await send(first)).body.alreadyExists,true);
+ const second={...first,id:"e45d5ff2-d75b-46c2-aad3-253720c16382",objectId:"f45d5ff2-d75b-46c2-aad3-253720c16382",lat:49.84003,visitDate:"2026-11-30"};
+ const r=await send(second);assert.equal(r.status,201);assert.equal(r.body.objectId,validId);
+ assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM objects").get().n,1);
+ assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM visits").get().n,2);
+ assert.equal(sql.prepare("SELECT user_id FROM object_responsible WHERE object_id=?").get(validId).user_id,managerId);
+ actor={id:other,role:"manager"};
+ assert.equal((await send(first)).status,404);
+ actor={id:admin,role:"admin"};
+ const list=await jsonResponse(makeRequest("/v1/objects","GET",undefined,bearer),db);
+ assert.equal(list.body.objects[0].assigned_ids,managerId);
+ sql.close();
 });

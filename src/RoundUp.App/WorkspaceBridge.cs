@@ -23,6 +23,9 @@ internal sealed class WorkspaceBridge
     private static string? _token;
     private static bool _sessionInitialized;
     private static bool _localOnly;
+    private static string? _actorId;
+    private static readonly object QueueLock = new();
+    private static readonly byte[] QueueEntropy = Encoding.UTF8.GetBytes("RoundUp.Workspace.ImportQueue.v1");
 
     internal static bool HasStartupSession => _sessionInitialized;
     internal static void SetStartupSession(string? token)
@@ -139,10 +142,12 @@ internal sealed class WorkspaceBridge
                 try
                 {
                     var me = await ApiAsync("GET", "/v1/me", null, _token, null);
+                    _actorId = me.GetProperty("user").GetProperty("id").GetString();
                     return new { signedIn = true, user = me.GetProperty("user"), url = ApiBase.ToString() };
                 }
                 catch (WorkspaceError authError) when (authError.Status is 401 or 403)
                 {
+                    _actorId = null;
                     return new { signedIn = false, expired = true, url = ApiBase.ToString() };
                 }
 
@@ -153,12 +158,14 @@ internal sealed class WorkspaceBridge
                     {
                         var me = await ApiAsync("GET", "/v1/me", null, candidate, null);
                         SaveToken(candidate);
+                        _actorId = me.GetProperty("user").GetProperty("id").GetString();
                         return new { signedIn = true, user = me.GetProperty("user") };
                     }
                     var credentials = JsonSerializer.SerializeToElement(new { login = GetString(root, "login"), password = GetString(root, "password") });
                     var result = await ApiAsync("POST", "/v1/login", credentials, null, null);
                     var remember = root.TryGetProperty("remember", out var opt) && opt.ValueKind == JsonValueKind.True;
                     SaveToken(result.GetProperty("apiToken").GetString() ?? "", remember);
+                    _actorId = result.GetProperty("user").GetProperty("id").GetString();
                     return new { signedIn = true, user = result.GetProperty("user") };
                 }
 
@@ -172,6 +179,7 @@ internal sealed class WorkspaceBridge
                     var token = result.GetProperty("apiToken").GetString();
                     if (token is null) throw new WorkspaceError(503, "Сервер не повернув ключ керівника.");
                     SaveToken(token);
+                    _actorId = result.GetProperty("userId").GetString();
                     // Do not post raw admin token to WebView or write it to logs.
                     return new { signedIn = true, user = new { id = result.GetProperty("userId").GetString(), display_name = displayName, role = "admin" } };
                 }
@@ -190,8 +198,13 @@ internal sealed class WorkspaceBridge
                 try { if (File.Exists(_tokenFile)) File.Delete(_tokenFile); }
                 catch (IOException) { throw new WorkspaceError(500, "Не вдалося видалити локальний ключ."); }
                 catch (UnauthorizedAccessException) { throw new WorkspaceError(500, "Немає доступу до локального ключа."); }
-                _token = null; _localOnly = false;
+                _token = null; _actorId = null; _localOnly = false;
                 return new { signedIn = false };
+
+            case "queuePut":
+            case "queueRead":
+            case "queueAck":
+                return ImportQueue(action, root);
 
             case "api":
                 if (_token is null) throw new WorkspaceError(401, "Спочатку увійдіть у спільне середовище.");
@@ -209,6 +222,66 @@ internal sealed class WorkspaceBridge
 
             default:
                 throw new WorkspaceError(400, "Невідома команда спільного середовища.");
+        }
+    }
+
+
+    // Queue files survive app restarts and local core port changes. Never include passwords or tokens.
+    private object ImportQueue(string action, JsonElement root)
+    {
+        var actor = GetString(root, "actorId");
+        if (_token is null || _actorId != actor || !Guid.TryParseExact(actor, "D", out var actorGuid))
+            throw new WorkspaceError(401, "Потрібна підтверджена сесія власника черги.");
+        var directory = Path.Combine(Path.GetDirectoryName(_tokenFile)!, "import-queue", actorGuid.ToString("D"));
+        static string ItemId(JsonElement item)
+        {
+            if (!item.TryGetProperty("id", out var value) || value.ValueKind != JsonValueKind.String ||
+                !Guid.TryParseExact(value.GetString(), "D", out var id))
+                throw new WorkspaceError(400, "Некоректний запис черги.");
+            return id.ToString("D");
+        }
+        lock (QueueLock)
+        {
+            Directory.CreateDirectory(directory);
+            if (action == "queuePut")
+            {
+                if (!root.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array || items.GetArrayLength() > 50)
+                    throw new WorkspaceError(400, "Некоректний пакет черги.");
+                foreach (var item in items.EnumerateArray())
+                {
+                    var id = ItemId(item);
+                    var file = Path.Combine(directory, id + ".dat");
+                    if (File.Exists(file)) continue;
+                    var bytes = Encoding.UTF8.GetBytes(item.GetRawText());
+                    if (bytes.Length > 24 * 1024) throw new WorkspaceError(400, "Запис черги завеликий.");
+                    var ciphertext = ProtectedData.Protect(bytes, QueueEntropy, DataProtectionScope.CurrentUser);
+                    var tmp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try { File.WriteAllBytes(tmp,ciphertext); File.Move(tmp,file); }
+                    finally { if (File.Exists(tmp)) File.Delete(tmp); }
+                }
+            }
+            if (action == "queueAck")
+            {
+                var id = ItemId(root);
+                var file = Path.Combine(directory, id + ".dat");
+                if (File.Exists(file)) File.Delete(file);
+            }
+            var paths = Directory.GetFiles(directory,"*.dat").OrderBy(p => p,StringComparer.Ordinal).ToArray();
+            if (action != "queueRead") return new { count = paths.Length };
+            var after = GetString(root,"after");
+            var selected = paths.Where(p => string.CompareOrdinal(Path.GetFileNameWithoutExtension(p),after)>0).Take(51).ToArray();
+            var results = new List<JsonElement>();
+            foreach (var file in selected.Take(50))
+            {
+                try
+                {
+                    var plaintext = ProtectedData.Unprotect(File.ReadAllBytes(file),QueueEntropy,DataProtectionScope.CurrentUser);
+                    try { using var doc=JsonDocument.Parse(plaintext); results.Add(doc.RootElement.Clone()); }
+                    finally { CryptographicOperations.ZeroMemory(plaintext); }
+                }
+                catch { throw new WorkspaceError(500, "Пошкоджено локальний запис черги. Оригінальні архіви залишилися на диску."); }
+            }
+            return new { items=results, count=paths.Length, nextAfter=selected.Length>50?Path.GetFileNameWithoutExtension(selected[49]):null };
         }
     }
 
