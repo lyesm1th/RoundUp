@@ -78,3 +78,32 @@
   .ru-cloud-panel { padding: 16px; }
   .ru-cloud-top h2 { font-size: 19px; }
 }
+
+.ru-cloud-panel.ru-cloud-wide {width:min(760px,100vw)}
+.ru-cloud-panel select {width:100%;box-sizing:border-box;border:1px solid #d5e2e7;border-radius:10px;padding:10px;color:#173543;background:white;margin-bottom:10px;font:13px "Segoe UI",sans-serif}
+.ru-cloud-item {flex-direction:column;align-items:flex-start;gap:4px}
+.ru-cloud-item small {color:#65818a;font-weight:500}
+.ru-cloud-item-name {overflow-wrap:anywhere}
+.ru-cloud-kpis {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:18px 0}
+.ru-cloud-kpi {padding:14px;border-radius:12px;background:white;border:1px solid #dce9e8}
+.ru-cloud-kpi small {color:#617a82;display:block;font-size:12px}
+.ru-cloud-kpi strong {display:block;font-size:28px;line-height:1.4;color:#176c60}
+.ru-cloud-metric {display:flex;justify-content:space-between;gap:12px;align-items:center;padding:9px 0;font-size:13px;border-bottom:1px solid #e3ecef}
+.ru-cloud-metric strong {white-space:nowrap}
+.ru-cloud-track {height:7px;border-radius:5px;background:#e2ebee;overflow:hidden;margin:4px 0 12px}
+.ru-cloud-fill {height:100%;background:#94a6ae}
+.ru-cloud-fill.stage-in_progress {background:#4989c7}
+.ru-cloud-fill.stage-follow_up {background:#d89b44}
+.ru-cloud-fill.stage-completed {background:#20977b}
+.ru-cloud-calendar {display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;margin:16px 0}
+.ru-cloud-weekday {text-align:center;color:#67828b;font-size:12px}
+.ru-cloud-day {min-height:54px;padding:4px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px}
+.ru-cloud-day small {font-size:9px;color:#0d6c68}
+.ru-cloud-day.is-selected {background:#a8efcb;border-color:#1a967c}
+.ru-cloud-overdue {color:#a5322c;font-weight:700}
+.ru-cloud-routebar {position:absolute;bottom:16px;left:50%;transform:translateX(-50%);z-index:13;background:white;border:1px solid #d1e4e7;border-radius:12px;box-shadow:0 4px 20px #26375150;display:flex;gap:8px;align-items:center;padding:8px;color:#173441;font:12px "Segoe UI",sans-serif}
+.ru-cloud-routebar[hidden] {display:none}
+.ru-cloud-routebar .ru-cloud-btn {min-height:30px;padding:5px 9px}
+.ru-cloud-pin.is-routed {background:#0f766e;border-color:#b4f0d6}
+.ru-cloud-visit-badge {position:absolute;top:-8px;right:-8px;background:#fff;color:#6030a1;border:1px solid #895ad2;min-width:19px;height:19px;border-radius:50%;display:grid;place-items:center;font-size:10px;font-weight:800;box-shadow:0 1px 4px #26375150}
+.ru-cloud-panel a.ru-cloud-btn {text-decoration:none;margin:5px 4px 5px 0}
