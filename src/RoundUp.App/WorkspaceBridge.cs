@@ -246,6 +246,67 @@ internal sealed class WorkspaceBridge
             case "queueAck":
                 return ImportQueue(action, root);
 
+            case "photoUpload":
+            {
+                if (_token is null || _actorId is null || GetString(root,"actorId") != _actorId)
+                    throw new WorkspaceError(401,"Потрібна сесія власника.");
+                if(!Guid.TryParseExact(GetString(root,"visitId"),"D",out var v) ||
+                   !Guid.TryParseExact(GetString(root,"photoId"),"D",out var ph))
+                    throw new WorkspaceError(400,"Некоректний ідентифікатор фото.");
+                var encoded=GetString(root,"base64");
+                if(encoded.Length>1_500_000)throw new WorkspaceError(413,"Стиснене фото завелике.");
+                byte[] bytes;
+                try{bytes=Convert.FromBase64String(encoded);}catch(FormatException){throw new WorkspaceError(400,"Некоректне фото.");}
+                if(bytes.Length==0||bytes.Length>1024*1024)throw new WorkspaceError(413,"Фото більше 1 МБ.");
+                var session=_token;var actor=_actorId;
+                using var req=new HttpRequestMessage(HttpMethod.Put,new Uri(ApiBase,$"/v1/visits/{v:D}/photos/{ph:D}"));
+                req.Headers.Authorization=new AuthenticationHeaderValue("Bearer",session);
+                req.Content=new ByteArrayContent(bytes);
+                req.Content.Headers.ContentType=new MediaTypeHeaderValue("image/jpeg");
+                using var res=await Client.SendAsync(req);
+                var text=await res.Content.ReadAsStringAsync();
+                using var parsed=JsonDocument.Parse(text);
+                if(!res.IsSuccessStatusCode)throw new WorkspaceError((int)res.StatusCode,GetString(parsed.RootElement,"error"));
+                if(_actorId!=actor||_token!=session)throw new WorkspaceError(401,"Сесію змінено.");
+                var manifest=Path.Combine(PhotoRoot,actor,v.ToString("D"),"manifest.dat");
+                try{File.Delete(manifest);}catch{}
+                return parsed.RootElement.Clone();
+            }
+            case "backupStatus":
+                return RoundUpBackups.Status(Path.GetDirectoryName(Path.GetDirectoryName(_tokenFile)!)!);
+            case "backupStart":
+            {
+                if(_token is null||_actorId is null)throw new WorkspaceError(401,"Спочатку увійдіть.");
+                var session=_token;var actor=_actorId;
+                var me=await ApiAsync("GET","/v1/me",null,session,null);
+                if(GetString(me.GetProperty("user"),"role")!="admin")throw new WorkspaceError(403,"Потрібні права керівника.");
+                if(_actorId!=actor||_token!=session)throw new WorkspaceError(401,"Сесію змінено.");
+                var force=root.TryGetProperty("force",out var f)&&f.ValueKind==JsonValueKind.True;
+                var dataRoot=Path.GetDirectoryName(Path.GetDirectoryName(_tokenFile)!)!;
+                RoundUpBackups.StartLocal(dataRoot,force,_log);
+                RoundUpBackups.StartCloud(dataRoot,actor,force,async path=>{
+                    if(_actorId!=actor||_token!=session)throw new InvalidOperationException("Сесію змінено.");
+                    return await ApiAsync("GET",path,null,session,null);
+                },_log);
+                return RoundUpBackups.Status(dataRoot);
+            }
+            case "backupOpen":
+            {
+                var dir=RoundUpBackups.Root(Path.GetDirectoryName(Path.GetDirectoryName(_tokenFile)!)!);
+                Directory.CreateDirectory(dir);
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(dir){UseShellExecute=true});
+                return new {ok=true};
+            }
+            case "exportReport":
+            {
+                if(_token is null||_actorId is null)throw new WorkspaceError(401,"Спочатку увійдіть.");
+                if(!root.TryGetProperty("rows",out var rows)||rows.ValueKind!=JsonValueKind.Array||rows.GetArrayLength()>10000)
+                    throw new WorkspaceError(400,"Некоректний звіт.");
+                using var dialog=new System.Windows.Forms.SaveFileDialog{Filter="Excel (*.xlsx)|*.xlsx",FileName="RoundUp-report.xlsx",AddExtension=true,OverwritePrompt=true};
+                if(dialog.ShowDialog()!=System.Windows.Forms.DialogResult.OK)return new {saved=false};
+                RoundUpBackups.WriteExcel(dialog.FileName,rows);
+                return new {saved=true};
+            }
             case "api":
             {
                 if (_token is null) throw new WorkspaceError(401, "Спочатку увійдіть у спільне середовище.");

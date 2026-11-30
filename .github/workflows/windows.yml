@@ -328,7 +328,7 @@ jobs:
           with zipfile.ZipFile(root/m['archive']) as z, z.open('RoundUpLauncher.next.exe') as f:
               assert hashlib.file_digest(f,'sha256').hexdigest()==m['launcherSha256'].lower()
           PY
-          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Самооновлення лаунчера" --notes "Незалежна версія лаунчера, автоматичне завантаження з GitHub за потреби, SHA-256, резервна копія і перезапуск із перевіркою. Версія відображається у заголовку. Дані та Cloudflare не змінено."
+          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Робочий центр" --notes "Історичні фото, резервні копії, журнал змін, звіти та Excel, контроль прострочених завдань, пошук дублікатів, карта щільності виїздів та оптимізація маршруту. Оригінали й локальна база збережені."
           gh release edit "$tag" --draft=false --latest
 
   ui-only:

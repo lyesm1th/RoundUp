@@ -640,6 +640,31 @@ async function visitPhotos(db,env,request,user,visitId,photoId,method){
  bad(405,"Недозволений метод");
 }
 
+
+const BACKUP_TABLES=Object.freeze({
+ users:"id,display_name,role,active,created_by,created_at",
+ objects:"*",object_access:"*",visits:"*",messages:"*",activity:"*",object_crm:"*",planned_visits:"*",object_responsible:"*",import_receipts:"*"
+});
+async function backupPage(db,user,url){
+ adminOnly(user);
+ const table=url.searchParams.get("table")||"";
+ if(!Object.hasOwn(BACKUP_TABLES,table))bad(400,"Неприпустима таблиця резервування");
+ const cursor=url.searchParams.get("after")||"0";
+ if(!/^\d{1,15}$/.test(cursor))bad(400,"Некоректний курсор");
+ const {results=[]}=await db.prepare("SELECT rowid AS backup_cursor,"+BACKUP_TABLES[table]+" FROM "+table+" WHERE rowid>? ORDER BY rowid LIMIT 101").bind(Number(cursor)).all();
+ const items=results.slice(0,100);
+ return respond({table,rows:items.map(({backup_cursor,...row})=>row),nextAfter:results.length>100?String(items.at(-1).backup_cursor):null});
+}
+async function periodReport(db,user,url){
+ const from=url.searchParams.get("from"),to=url.searchParams.get("to"),today=url.searchParams.get("today");
+ if(!validDay(from)||!validDay(to)||!validDay(today)||from>to||Date.parse(to)-Date.parse(from)>366*DAY_MS)bad(400,"Вкажіть період до одного року");
+ const visibility=objectVisibilitySql(),params=[user.role,user.id,user.id];
+ const visits=await db.prepare("SELECT v.manager_id,u.display_name,COUNT(*) AS visits,COUNT(DISTINCT v.object_id) AS visited_objects FROM visits v JOIN objects o ON o.id=v.object_id JOIN users u ON u.id=v.manager_id WHERE v.visit_date BETWEEN ? AND ? AND (?='admin' OR v.manager_id=?) AND "+visibility+" GROUP BY v.manager_id,u.display_name ORDER BY u.display_name").bind(from,to,user.role,user.id,...params).all();
+ const plans=await db.prepare("SELECT p.manager_id,u.display_name,COUNT(*) AS plans,SUM(CASE WHEN p.status='done' THEN 1 ELSE 0 END) AS done,SUM(CASE WHEN p.status='planned' AND p.planned_date<? THEN 1 ELSE 0 END) AS overdue FROM planned_visits p JOIN objects o ON o.id=p.object_id JOIN users u ON u.id=p.manager_id WHERE p.planned_date BETWEEN ? AND ? AND (?='admin' OR p.manager_id=?) AND "+visibility+" GROUP BY p.manager_id,u.display_name ORDER BY u.display_name").bind(today,from,to,user.role,user.id,...params).all();
+ const late=await db.prepare("SELECT p.id,p.object_id,p.planned_date,p.note,p.manager_id,o.title AS object_title,u.display_name AS manager_name FROM planned_visits p JOIN objects o ON o.id=p.object_id JOIN users u ON u.id=p.manager_id WHERE p.status='planned' AND p.planned_date<? AND (?='admin' OR p.manager_id=?) AND "+visibility+" ORDER BY p.planned_date,p.id LIMIT 201").bind(today,user.role,user.id,...params).all();
+ return respond({from,to,visits:visits.results||[],plans:plans.results||[],overdue:(late.results||[]).slice(0,200),overdueTruncated:(late.results||[]).length>200});
+}
+
 async function route(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.split("/").filter(Boolean);
@@ -675,6 +700,8 @@ async function route(request, env) {
     if (path[3] === "password" && path.length === 4 && method === "POST") return changeCredential(db,request,user,id);
     if (path[3] === "rotate-token" && path.length === 4 && method === "POST") return rotateUserToken(db, id);
   }
+  if (method === "GET" && url.pathname === "/v1/backup") return backupPage(db,user,url);
+  if (method === "GET" && url.pathname === "/v1/report") return periodReport(db,user,url);
   if (method === "GET" && url.pathname === "/v1/dashboard") return dashboard(db,user);
   if (method === "GET" && url.pathname === "/v1/plans") return listPlans(db,user,url);
   if (method === "PATCH" && path.length === 3 && path[0] === "v1" && path[1] === "plans") return editPlan(db,request,user,requiredId(path[2]));

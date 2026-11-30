@@ -335,3 +335,21 @@ test("field notification and object chat CORS remain authenticated",async()=>{
     assert.equal(denied.status,401);
   }
 });
+
+test("backup is admin-only and cannot export credentials or tokens",async()=>{
+ const manager=mockDb();const admin=mockDb({id:managerId,role:"admin",display_name:"Admin"});
+ assert.equal((await jsonResponse(makeRequest("/v1/backup?table=objects","GET",undefined,bearer),manager)).status,403);
+ for(const table of ["api_tokens","user_credentials","password_sessions","objects;DROP TABLE users"])
+  assert.equal((await jsonResponse(makeRequest("/v1/backup?table="+encodeURIComponent(table),"GET",undefined,bearer),admin)).status,400);
+ assert.equal((await jsonResponse(makeRequest("/v1/backup?table=users","GET",undefined,bearer),admin)).status,200);
+ assert.ok(admin.calls.some(x=>x.sql?.startsWith("SELECT rowid AS backup_cursor,id,display_name,role,active,created_by,created_at FROM users")));
+});
+test("period report validates dates and scopes visits, plans and overdue to actor",async()=>{
+ const db=mockDb();
+ assert.equal((await jsonResponse(makeRequest("/v1/report?from=2026-01-01&to=2028-01-01&today=2026-11-30","GET",undefined,bearer),db)).status,400);
+ const result=await jsonResponse(makeRequest("/v1/report?from=2026-11-01&to=2026-11-30&today=2026-11-30","GET",undefined,bearer),db);
+ assert.equal(result.status,200);
+ const statements=db.calls.filter(x=>x.sql?.includes("JOIN objects o"));
+ assert.equal(statements.length,3);
+ for(const q of statements){assert.ok(q.sql.includes("object_access"));assert.ok(q.args.includes(managerId));}
+});

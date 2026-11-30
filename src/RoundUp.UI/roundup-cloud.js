@@ -240,7 +240,7 @@
       state.users = (result.users || []).filter(u => u.role === "manager");
     } else state.users = [];
     if(state.user?.role!=="admin")state.managerFilter="all";
-    syncPins(); updateMapControls();
+    syncPins(); updateMapControls();autoBackup();
   }
   function renderSignedIn() {
     panel.replaceChildren();
@@ -266,6 +266,8 @@
     controls.append(btn("+ Об'єкт", () => showCreateObject(), "is-primary"));
     const upload = btn("↑ Локальні точки", () => busy(upload, publishLocalPoints));
     controls.append(upload);
+    controls.append(btn("Синхронізація",showSyncCenter),btn("Дублікати",showDuplicates),btn("Звіти",showReports));
+    if(state.user?.role==="admin")controls.append(btn("Резервні копії",showBackups));
     controls.append(btn("Мій профіль", () => showEditProfile(state.user,true)));
     controls.append(btn("Змінити пароль", showChangePassword));
     if (state.user?.role === "admin") controls.append(btn("Менеджери", showManagers));
@@ -279,12 +281,13 @@
     stageSelect.append(new Option("Усі статуси",""));
     for(const [value,label] of Object.entries(stages)) stageSelect.append(new Option(label,value));
     stageSelect.value=state.stageFilter; filters.append(search.wrapper,stageSelect);
+    const visitFilter=el("select");visitFilter.setAttribute("aria-label","Наявність виїздів");visitFilter.append(new Option("Усі об’єкти",""),new Option("Без виїздів","none"),new Option("Є виїзди","yes"),new Option("Без GPS","nogps"));visitFilter.value=state.visitFilter||"";filters.append(visitFilter);
     if(state.user?.role==="admin"){const manager=managerDropdown();manager.addEventListener("change",()=>{setManagerFilter(manager.value);paintList();});filters.append(manager);}
     panel.append(filters);
     const list=el("div","ru-cloud-object-list"); panel.append(list);
     function paintList(){
       list.replaceChildren();
-      const items=state.objects.filter(o=>managerMatches(o)&&(!state.stageFilter||(o.crm_stage||"new")===state.stageFilter)&&safeText(o.title).toLowerCase().includes(state.filterText.toLowerCase()));
+      const items=state.objects.filter(o=>managerMatches(o)&&(!state.visitFilter||(state.visitFilter==="none"?!Number(o.visit_count):state.visitFilter==="yes"?Number(o.visit_count)>0:o.lat==null||o.lon==null))&&(!state.stageFilter||(o.crm_stage||"new")===state.stageFilter)&&safeText(o.title).toLowerCase().includes(state.filterText.toLowerCase()));
       if(!items.length) list.append(el("p","ru-cloud-muted","Немає об'єктів за обраними умовами."));
       for(const obj of items){
         const card=btn("",()=>openObject(obj.id),"ru-cloud-item");
@@ -294,8 +297,8 @@
       }
     }
     search.input.addEventListener("input",()=>{state.filterText=search.input.value;paintList();});
-    stageSelect.addEventListener("change",()=>{state.stageFilter=stageSelect.value;paintList();});paintList();
-    panel.append(el("p", "ru-cloud-footnote", "Нові архіви менеджера синхронізуються автоматично. Старі локальні точки — за кнопкою «Локальні точки». Фото з локальних ZIP і маршрути залишаються на ПК."));
+    stageSelect.addEventListener("change",()=>{state.stageFilter=stageSelect.value;paintList();});visitFilter.addEventListener("change",()=>{state.visitFilter=visitFilter.value;paintList();});paintList();
+    panel.append(el("p", "ru-cloud-footnote", "Нові архіви менеджера синхронізуються автоматично. Старі локальні точки — за кнопкою «Локальні точки». Оригінали фото та маршрути залишаються на ПК. Стиснені історичні фото можна передати через «Синхронізація»."));
   }
 
   // Explicit, idempotent copy of local GeoZamir points into the shared database.
@@ -411,6 +414,134 @@
   setInterval(()=>{if(queuedCount>0)void drainQueue();},120000);
   window.addEventListener("online",()=>{void drainQueue();});
 
+
+  // Route ordering: preserve chosen departure, nearest neighbour followed by bounded 2-opt.
+  function routeLength(items){let total=0;for(let i=1;i<items.length;i++)total+=distance(items[i-1].lat,items[i-1].lon,items[i].lat,items[i].lon);return total;}
+  function optimizedRoute(items){
+    if(items.length<3)return items.slice();
+    const d=(a,b)=>distance(a.lat,a.lon,b.lat,b.lon);
+    const remaining=items.slice(1),result=[items[0]];
+    while(remaining.length){let best=0;for(let i=1;i<remaining.length;i++)if(d(result.at(-1),remaining[i])<d(result.at(-1),remaining[best]))best=i;result.push(remaining.splice(best,1)[0]);}
+    if(result.length<=150)for(let pass=0;pass<8;pass++){let improved=false;for(let a=1;a<result.length-1;a++)for(let b=a+1;b<result.length;b++){
+      const old=d(result[a-1],result[a])+(b+1<result.length?d(result[b],result[b+1]):0);
+      const next=d(result[a-1],result[b])+(b+1<result.length?d(result[a],result[b+1]):0);
+      if(next+0.1<old){result.splice(a,b-a+1,...result.slice(a,b+1).reverse());improved=true;}
+    }if(!improved)break;}
+    return routeLength(result)<=routeLength(items)?result:items.slice();
+  }
+  const auditNames={object_created:"Створено об’єкт",object_updated:"Змінено об’єкт",visit_added:"Додано виїзд",message_added:"Повідомлення",assignments_changed:"Змінено доступ",responsible_changed:"Змінено відповідального",crm_stage_changed:"Змінено статус",plan_created:"Заплановано виїзд",plan_updated:"Змінено план",archive_imported:"Імпорт архіву"};
+  async function drawHistory(node,id){
+    node.replaceChildren(el("p","ru-cloud-muted","Завантаження журналу…"));
+    try{const data=await api("GET","/v1/objects/"+id+"/history");if(!panel.contains(node))return;node.replaceChildren();
+      for(const entry of data.history||[]){const row=el("div","ru-cloud-visit");row.append(el("strong","",auditNames[entry.kind]||entry.kind),el("p","",entry.actor_name+" · "+new Date(entry.created_at).toLocaleString("uk-UA")));node.append(row);}
+      if(!data.history?.length)node.append(el("p","ru-cloud-muted","Записів поки немає."));
+    }catch(error){if(panel.contains(node))node.replaceChildren(el("p","ru-cloud-muted",error.message));}
+  }
+  function duplicatePairs(objects,meters=35){
+    const valid=objects.filter(o=>o.lat!=null&&o.lon!=null),pairs=[];
+    for(let i=0;i<valid.length;i++)for(let k=i+1;k<valid.length;k++){const a=valid[i],b=valid[k];if(Math.abs(a.lat-b.lat)>meters/110000)continue;const m=distance(a.lat,a.lon,b.lat,b.lon);if(m<=meters)pairs.push({a,b,m});}
+    return pairs.sort((a,b)=>a.m-b.m);
+  }
+  function showDuplicates(){
+    state.selected=null;panel.replaceChildren();heading("Можливі дублікати");panel.append(btn("← До об’єктів",renderSignedIn),el("p","ru-cloud-muted","Пари точок поблизу одна одної. Це кандидати на перевірку, не автоматичне об’єднання: сусідні забудови можуть бути різними."));
+    const radius=el("select");for(const v of [12,25,35,50,100])radius.append(new Option(v+" м",String(v)));radius.value="35";const body=el("div");panel.append(radius,body);
+    const paint=()=>{const pairs=duplicatePairs(state.objects,Number(radius.value));body.replaceChildren(el("p","","Знайдено пар: "+pairs.length));
+      for(const {a,b,m} of pairs.slice(0,200)){const row=el("div","ru-cloud-visit");row.append(el("strong","",m.toFixed(1)+" м"),btn(a.title,()=>openObject(a.id)),btn(b.title,()=>openObject(b.id)));body.append(row);}
+      if(pairs.length>200)body.append(el("p","ru-cloud-muted","Показано перші 200 пар."));};
+    radius.onchange=paint;paint();
+  }
+  function showReports(){
+    state.selected=null;panel.replaceChildren();heading("Звіти та контроль виконання");panel.append(btn("← До об’єктів",renderSignedIn));
+    const from=field("Від","","date"),to=field("До","","date");from.input.value=formDate().slice(0,7)+"-01";to.input.value=formDate();panel.append(from.wrapper,to.wrapper);
+    const body=el("div"),run=btn("Сформувати",()=>busy(run,draw),"is-primary");panel.append(run,body);
+    async function draw(){
+      body.replaceChildren(el("p","ru-cloud-muted","Завантаження…"));
+      const data=await api("GET","/v1/report?"+new URLSearchParams({from:from.input.value,to:to.input.value,today:formDate()}).toString());if(!panel.contains(body))return;
+      const by=new Map();for(const item of [...(data.visits||[]),...(data.plans||[])])by.set(item.manager_id,{...by.get(item.manager_id),...item});
+      if(state.user?.role==="admin")for(const u of state.users)if(!by.has(u.id))by.set(u.id,{display_name:u.display_name});
+      const rows=[["Період",data.from,data.to],["Менеджер","Виїзди","Унікальні об’єкти","Плани","Виконано","Прострочено"]];
+      let visits=0,done=0,planned=0;for(const item of by.values()){visits+=Number(item.visits||0);done+=Number(item.done||0);planned+=Number(item.plans||0);rows.push([item.display_name,Number(item.visits||0),Number(item.visited_objects||0),Number(item.plans||0),Number(item.done||0),Number(item.overdue||0)]);}
+      body.replaceChildren(el("div","ru-cloud-summary","Виїздів: "+visits+" · Виконано планів: "+done+" / "+planned));
+      for(const r of rows.slice(2)){const card=el("div","ru-cloud-visit");card.append(el("strong","",r[0]),el("p","",r[1]+" виїздів · "+r[2]+" об’єктів · "+r[4]+"/"+r[3]+" планів · "+r[5]+" прострочено"));body.append(card);}
+      body.append(el("h4","","Прострочені завдання (усі дати)"));
+      rows.push([],["Дата","Об’єкт","Менеджер","Примітка"]);
+      for(const item of data.overdue||[]){rows.push([item.planned_date,item.object_title,item.manager_name,item.note||""]);const card=el("div","ru-cloud-visit");card.append(el("strong","ru-cloud-overdue",item.planned_date+" · "+item.manager_name),btn(item.object_title,()=>openObject(item.object_id)),el("p","",item.note||""));body.append(card);}
+      if(!data.overdue?.length)body.append(el("p","ru-cloud-muted","Прострочених завдань немає."));
+      if(data.overdueTruncated)body.append(el("p","ru-cloud-muted","Показано перші 200 прострочених завдань."));
+      const save=btn("Експорт Excel (.xlsx)",()=>busy(save,async()=>{const r=await request("exportReport",{rows});if(r.saved)notice("Звіт збережено.");}));body.append(save);
+    }
+    void busy(run,draw);
+  }
+  async function showBackups(){
+    state.selected=null;panel.replaceChildren();heading("Резервні копії");panel.append(btn("← До об’єктів",renderSignedIn),el("p","ru-cloud-muted","Локальні архіви — щотижня (2 копії), CRM — щодня при активній сесії керівника (7 копій). Зберігаються лише на ПК. Хмарний експорт не містить паролів, токенів та байтів R2; це логічний експорт, не транзакційний знімок."));
+    const body=el("div");const refresh=btn("Оновити стан",()=>busy(refresh,paint)),start=btn("Створити зараз",()=>busy(start,async()=>{await request("backupStart",{force:true});await paint();}),"is-primary");
+    panel.append(start,refresh,btn("Відкрити папку копій",()=>void request("backupOpen")),body);
+    async function paint(){const r=await request("backupStatus");if(!panel.contains(body))return;body.replaceChildren(el("p","","Локальна: "+(r.localBusy?"створюється":r.local?new Date(r.local).toLocaleString("uk-UA"):"відсутня")),el("p","","CRM: "+(r.cloudBusy?"створюється":r.cloud?new Date(r.cloud).toLocaleString("uk-UA"):"відсутня")));
+      for(const e of [r.localError,r.cloudError].filter(Boolean))body.append(el("p","ru-cloud-overdue",e));if(r.localBusy||r.cloudBusy)setTimeout(()=>{if(panel.contains(body))void paint().catch(()=>{});},3000);}
+    await paint();
+  }
+  let backupCheckAt=0;
+  function autoBackup(){if(state.user?.role!=="admin"||Date.now()-backupCheckAt<3600000)return;backupCheckAt=Date.now();void request("backupStart",{force:false}).catch(()=>{});}
+  let photoSyncBusy=false,lastPhotoSync="",lastImportSync="";
+  async function compressedPhoto(src){
+    const response=await fetch(src);if(!response.ok)throw Error("Локальне фото недоступне");const blob=await response.blob();
+    if(blob.size>50*1024*1024)throw Error("Оригінал завеликий для стиснення");
+    const digest=new Uint8Array(await crypto.subtle.digest("SHA-256",await blob.arrayBuffer()));
+    const hash=Array.from(digest,x=>x.toString(16).padStart(2,"0")).join("");
+    const bitmap=await createImageBitmap(blob);
+    try{
+      const canvas=document.createElement("canvas");
+      for(const max of [1280,960,640]){
+        const scale=Math.min(1,max/Math.max(bitmap.width,bitmap.height));canvas.width=Math.max(1,Math.round(bitmap.width*scale));canvas.height=Math.max(1,Math.round(bitmap.height*scale));canvas.getContext("2d",{alpha:false}).drawImage(bitmap,0,0,canvas.width,canvas.height);
+        for(const q of [.78,.65,.52,.42]){const copy=await new Promise(resolve=>canvas.toBlob(resolve,"image/jpeg",q));if(copy&&copy.size<=300*1024)return {hash,copy};}
+      }throw Error("Не вдалося стиснути до 300 КБ");
+    }finally{bitmap.close();}
+  }
+  async function base64Blob(blob){const bytes=new Uint8Array(await blob.arrayBuffer());let text="";for(let i=0;i<bytes.length;i+=8192)text+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(text);}
+  async function syncHistoricalPhotos(progress){
+    if(photoSyncBusy||!state.user)return;photoSyncBusy=true;
+    const actor=state.user.id,project=bridge.state.currentProjectId;let uploaded=0,already=0,failed=0,unmatched=0,skipped=0;
+    const current=()=>state.user?.id===actor&&bridge.state.currentProjectId===project;
+    const records=gpsRecords(bridge.state.records||[]).filter(r=>r.images?.length);
+    const byObject=new Map();
+    try{
+      for(const record of records){if(!current())throw Error("Змінено акаунт або проєкт.");const ids=await localCloudIds(record);const payload=await payloadFor(record,String(project||"default").slice(0,100)).catch(()=>null);
+        const exact=state.objects.filter(o=>ids.includes(o.id)||payload?.objectId===o.id||localLinks.get(payload?.id)===o.id);
+        const matches=exact.length?exact:state.objects.filter(o=>localTitle(record).trim().toLowerCase()===safeText(o.title).trim().toLowerCase()&&distance(record.geo.lat,record.geo.lng,o.lat,o.lon)<=12);
+        if(matches.length!==1){unmatched++;continue;}const list=byObject.get(matches[0].id)||[];list.push(record);byObject.set(matches[0].id,list);}
+      for(const [id,local] of byObject){
+        if(!current())throw Error("Змінено акаунт або проєкт.");
+        progress("Перевірка "+(state.objects.find(o=>o.id===id)?.title||id)+" · передано "+uploaded);
+        let visits;
+        try{visits=(await api("GET","/v1/objects/"+id+"/visits")).visits||[];}catch(error){if(!error.status||error.status===401||error.status===429||error.status>=500)throw error;failed++;continue;}
+        for(const visit of visits){
+          if(!current())throw Error("Змінено акаунт або проєкт.");
+          if(state.user.role!=="admin"&&visit.manager_id!==actor){skipped++;continue;}
+          if(!/(?:історичний виїзд|імпортовано з локального roundup|фото\s+(?:залишилися|залишились)\s+локально|локальних фото\s*:)/i.test(safeText(visit.note)))continue;
+          const photos=await localPhotosForVisit(visit,Promise.resolve(local));
+          if(!photos.length){unmatched++;continue;}
+          let known;try{known=new Set(((await api("GET","/v1/visits/"+visit.id+"/photos",undefined,true)).photos||[]).map(p=>p.id));}catch(error){if(!error.status||error.status===401||error.status===429||error.status>=500)throw error;failed++;continue;}
+          for(const photo of photos){
+            if(!current())throw Error("Змінено акаунт або проєкт.");
+            try{
+              const {hash,copy}=await compressedPhoto(photo.src);const photoId=await stableUuid("roundup-historical-photo-v1|"+visit.id+"|"+hash);
+              if(known.has(photoId)){already++;continue;}if(known.size>=12){skipped++;continue;}
+              const base64=await base64Blob(copy);if(!current())throw Error("Змінено акаунт або проєкт.");
+              const result=await request("photoUpload",{actorId:actor,visitId:visit.id,photoId,base64});known.add(photoId);if(result.alreadyExists)already++;else uploaded++;
+            }catch(error){failed++;if(!current()||error.status===401||error.status===429||error.status===503||error.status===507)throw error;}
+          }
+        }
+      }
+    }finally{photoSyncBusy=false;lastPhotoSync="Передано: "+uploaded+" · вже є: "+already+" · помилки: "+failed+" · без однозначного зіставлення: "+unmatched+" · пропущено: "+skipped;progress(lastPhotoSync);}
+  }
+  function showSyncCenter(){
+    state.selected=null;panel.replaceChildren();heading("Центр синхронізації");
+    const info=el("p","", "Черга точок: "+queuedCount+(syncError?" · "+syncError:"")),photo=el("p","ru-cloud-muted",lastPhotoSync||"Історичні фото ще не перевірялися.");
+    const retry=btn("Повторити синхронізацію точок",()=>busy(retry,async()=>{await drainQueue();info.textContent="Черга точок: "+queuedCount+(syncError?" · "+syncError:"");}));
+    const upload=btn("Передати історичні фото поточного проєкту",()=>busy(upload,async()=>{if(!confirm("Передати стиснені копії історичних фотографій для доступних виїздів? Оригінали залишаються на ПК."))return;await syncHistoricalPhotos(text=>{photo.textContent=text;});}),"is-primary");
+    panel.append(btn("← До об’єктів",renderSignedIn),info,retry,el("h4","","Історичні фото"),el("p","ru-cloud-muted","Передаються лише однозначно зіставлені історичні виїзди, до 12 фото/виїзд, до 300 КБ кожне. Доступ перевіряється сервером. Повторне виконання не створює копій з тим самим вмістом."),photo,upload);
+  }
+
   async function showDashboard() {
     state.selected=null; panel.replaceChildren(); heading("Дашборд команди");
     panel.append(btn("← До об'єктів",renderSignedIn));
@@ -444,7 +575,7 @@
         if(usage){const percent=Math.min(100,Math.round(100*usage.usedBytes/usage.limitBytes));body.append(el("p","", (usage.usedBytes/1e9).toFixed(3)+" / "+(usage.limitBytes/1e9)+" ГБ (використано або зарезервовано) · "+percent+"%"));const track=el("div","ru-cloud-track"),fill=el("div","ru-cloud-fill "+(percent>=85?"stage-follow_up":"stage-completed"));fill.style.width=percent+"%";track.append(fill);body.append(track);if(percent>=85)body.append(el("p","ru-cloud-overdue","Сховище наближається до внутрішнього ліміту."));}
         else body.append(el("p","ru-cloud-muted","Обсяг буде визначено при першому новому завантаженні фото."));
       }
-      body.append(btn("Оновити",showDashboard));
+      body.append(btn("Звіти та прострочені завдання",showReports),btn("Оновити",showDashboard));
     } catch(error){notice(error.message,true);body.replaceChildren();}
   }
   async function readPlans(month) {
@@ -581,6 +712,8 @@
       a.href="https://www.google.com/maps/dir/?"+params.toString();a.target="_blank";a.rel="noopener noreferrer";panel.append(a);
     }
     if(items.length>5)panel.append(el("p","ru-cloud-muted","Довгий маршрут розділено на частини зі спільною кінцевою/початковою точкою."));
+    if(items.length>2)panel.append(btn("Оптимізувати порядок",()=>{state.routeIds=optimizedRoute(items).map(o=>o.id);syncPins();showRoute();},"is-primary"));
+    if(items.length>1)panel.append(el("p","ru-cloud-muted","Орієнтовна довжина по прямій: "+(routeLength(items)/1000).toFixed(1)+" км. Дорожній маршрут розраховує Google Maps."));
     panel.append(btn("Очистити маршрут",()=>{state.routeIds=[];syncPins();showRoute();}),btn("Повернутися до карти",closePanel));
   }
 
@@ -600,6 +733,7 @@
         payload.lat = lat.input.value ? Number(lat.input.value) : null;
         payload.lon = lon.input.value ? Number(lon.input.value) : null;
       }
+      if(payload.lat!=null&&payload.lon!=null){const close=state.objects.filter(o=>distance(payload.lat,payload.lon,o.lat,o.lon)<=35);if(close.length&&!confirm("Поруч уже є "+close.length+" об’єкт(ів): "+close.slice(0,4).map(o=>o.title).join(", ")+". Створити окремий об’єкт?"))return;}
       await api("POST", "/v1/objects", payload);
       await loadObjects(); renderSignedIn(); notice("Об'єкт створено. Керівник призначить відповідальних.");
     }), "is-primary");
@@ -752,7 +886,7 @@
       const fromArchive=matching.filter(({record})=>normalize(record.sourceName)===normalize(archive));
       const dated=fromArchive.filter(({record})=>localDay(record)===visit.visit_date);
       if(dated.length===1)selected=dated[0].record;
-      else if(!dated.length&&fromArchive.length===1)selected=fromArchive[0].record;
+      else if(!dated.length&&fromArchive.length===1&&!localDay(fromArchive[0].record))selected=fromArchive[0].record;
     }else {
       const dated=matching.filter(({record})=>localDay(record)===visit.visit_date);
       if(dated.length===1)selected=dated[0].record;
@@ -886,9 +1020,9 @@
     const tabs=el("div","ru-cloud-object-tabs");tabs.setAttribute("role","tablist");body.append(tabs);
     const sections={};
     function section(key,label){const node=el("section","ru-cloud-object-section");node.setAttribute("role","tabpanel");const tab=btn(label,()=>selectTab(key));tab.setAttribute("role","tab");tabs.append(tab);body.append(node);sections[key]={node,tab};return node;}
-    let plansLoaded=false;
-    function selectTab(key){state.objectTab=key;for(const [k,{node,tab}] of Object.entries(sections)){node.hidden=k!==key;tab.classList.toggle("is-active",k===key);tab.setAttribute("aria-selected",String(k===key));}if(key==="plans"&&!plansLoaded){plansLoaded=true;void drawObjectPlans();}}
-    const overview=section("overview","Об’єкт"),visits=section("visits","Виїзди ("+Number(obj.visit_count||0)+")"),plans=section("plans","Планування"),chat=section("chat","Чат ("+state.messages.length+")");
+    let plansLoaded=false,historyLoaded=false;
+    function selectTab(key){state.objectTab=key;for(const [k,{node,tab}] of Object.entries(sections)){node.hidden=k!==key;tab.classList.toggle("is-active",k===key);tab.setAttribute("aria-selected",String(k===key));}if(key==="plans"&&!plansLoaded){plansLoaded=true;void drawObjectPlans();}if(key==="history"&&!historyLoaded){historyLoaded=true;void drawHistory(history,obj.id);}}
+    const overview=section("overview","Об’єкт"),visits=section("visits","Виїзди ("+Number(obj.visit_count||0)+")"),plans=section("plans","Планування"),chat=section("chat","Чат ("+state.messages.length+")"),history=section("history","Журнал змін");
     const photoCache=new Map();
     if(state.visits.length){
       overview.append(el("h4","","Фото та примітка останнього виїзду"),visitPhotoCard(state.visits[0],body,photoCache,true,localRecords));
@@ -1040,7 +1174,9 @@
   const mode=el("select");mode.setAttribute("aria-label","Режим карти");mode.append(new Option("Спільна карта","shared"),new Option("Локальна карта","local"));
   const manager=el("select");manager.setAttribute("aria-label","Менеджер спільної карти");
   const status=el("span","ru-cloud-sync-status");
-  mapTools.append(mode,manager,status);document.querySelector(".map-tools")?.prepend(mapTools);
+  const heat=btn("Щільність",()=>{state.heatmap=!state.heatmap;heat.classList.toggle("is-active",state.heatmap);syncPins();});heat.setAttribute("title","Щільність відвіданих об’єктів, не GPS-треків");
+  const heatLayer=el("div","ru-cloud-heat");mapCanvas?.insertBefore(heatLayer,pins);
+  mapTools.append(mode,manager,heat,status);document.querySelector(".map-tools")?.prepend(mapTools);
   mode.addEventListener("change",()=>{state.mapMode=mode.value;syncPins();bridge.refresh?.();});
   manager.addEventListener("change",()=>{setManagerFilter(manager.value);});
   routeBar.addEventListener("pointerdown",e=>e.stopPropagation());
@@ -1061,20 +1197,20 @@
   function updateMapControls(){
     mapTools.hidden=!state.user;
     mode.value=state.mapMode;
-    manager.hidden=!isSharedMap()||state.user?.role!=="admin";
+    manager.hidden=!isSharedMap()||state.user?.role!=="admin";heat.hidden=!isSharedMap();
     const signature=state.users.map(u=>u.id+u.display_name+u.active).join("|");
     if(manager.dataset.signature!==signature){populateManagers(manager);manager.dataset.signature=signature;}
     manager.value=state.managerFilter;
-    status.textContent=queuedCount?"Черга: "+queuedCount:draining?"Синхронізація…":"";
+    status.textContent=queuedCount?"Черга: "+queuedCount:draining?"Синхронізація…":syncError?"Помилка синхронізації":"Синхронізовано";
     status.title=syncError||"Нові архіви синхронізуються автоматично";
-    status.classList.toggle("is-error",!!syncError&&queuedCount>0);
+    status.classList.toggle("is-error",!!syncError);
   }
   let pinZoom=null,shownClusters=[];
   function syncPins(){
     updateMapControls();
     const shared=isSharedMap();
     mapArea?.classList.toggle("ru-cloud-shared-mode",shared);
-    pins.replaceChildren();routeBar.replaceChildren();
+    pins.replaceChildren();routeBar.replaceChildren();heatLayer.replaceChildren();heatLayer.hidden=!shared||!state.heatmap;
     if(!shared){pins.hidden=true;routeBar.hidden=true;return;}
     document.getElementById("mapEmpty").hidden=true;
     state.routeIds=state.routeIds.filter(id=>state.objects.some(o=>o.id===id&&o.lat!=null&&o.lon!=null));
@@ -1105,10 +1241,12 @@
     positionPins();
   }
   function positionPins(){
-    if(!isSharedMap()){pins.hidden=true;routeBar.hidden=true;return;}
+    if(!isSharedMap()){pins.hidden=true;routeBar.hidden=true;heatLayer.hidden=true;return;}
     pins.hidden=!!window.RoundUpProfiles?.isDrawing?.()||!!window.RoundUpCoverage?.isDrawing?.();
     routeBar.hidden=pins.hidden||!state.routeIds.length;
     const width=mapCanvas?.clientWidth||0,height=mapCanvas?.clientHeight||0;
+    heatLayer.hidden=pins.hidden||!state.heatmap;
+    if(!heatLayer.hidden){const cells=new Map();for(const o of visibleObjects()){if(!Number(o.visit_count))continue;const pos=bridge.toScreen(Number(o.lat),Number(o.lon));if(!pos||!Number.isFinite(pos.x)||!Number.isFinite(pos.y)||pos.x<0||pos.y<0||pos.x>width||pos.y>height)continue;const x=Math.floor(pos.x/55)*55+27,y=Math.floor(pos.y/55)*55+27,key=x+"|"+y;const cell=cells.get(key)||{x,y,count:0};cell.count+=Number(o.visit_count);cells.set(key,cell);}heatLayer.replaceChildren();const max=Math.max(1,...Array.from(cells.values(),v=>v.count));for(const cell of cells.values()){const dot=el("span","ru-cloud-heat-dot");dot.style.left=cell.x+"px";dot.style.top=cell.y+"px";dot.style.opacity=String(.18+.62*Math.sqrt(cell.count/max));heatLayer.append(dot);}}
     for(const pin of pins.children){const screen=bridge.toScreen(Number(pin.dataset.lat),Number(pin.dataset.lon));const visible=screen&&Number.isFinite(screen.x)&&Number.isFinite(screen.y)&&screen.x>=-35&&screen.y>=-35&&screen.x<=width+35&&screen.y<=height+45;pin.hidden=!visible;if(visible){pin.style.left=screen.x+"px";pin.style.top=screen.y+"px";}}
   }
   function mapChanged(){if(!isSharedMap())return;if(pinZoom!==bridge.state.zoom)syncPins();else positionPins();}

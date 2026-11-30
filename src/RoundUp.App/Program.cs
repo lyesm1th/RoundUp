@@ -56,6 +56,7 @@ internal static class Program
             }
             SynchronizationContext.SetSynchronizationContext(null);
             WriteLog("RoundUp started: direct GeoZamir connection, no HTTP proxy");
+            RoundUpBackups.StartLocal(Data,false,WriteLog);
             knownChromeIds = Process.GetProcessesByName("chrome").Select(p => p.Id).ToHashSet();
             StartNativeWindow();
             _ = Task.Run(UpgradeInstalledLauncherAsync);

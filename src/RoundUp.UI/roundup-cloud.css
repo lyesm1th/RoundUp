@@ -162,3 +162,5 @@
 .ru-cloud-gallery-item.is-enlarged .ru-cloud-gallery-tile{max-height:65vh}
 .ru-cloud-local-photo-note{margin:2px 0 6px;white-space:pre-wrap;overflow-wrap:anywhere;color:#173543;font-size:13px}
 .ru-cloud-gallery:has(> :only-child){grid-template-columns:minmax(0,1fr)}
+
+.ru-cloud-heat{position:absolute;inset:0;pointer-events:none;z-index:6;overflow:hidden}.ru-cloud-heat[hidden]{display:none!important}.ru-cloud-heat-dot{position:absolute;width:105px;height:105px;transform:translate(-50%,-50%);background:radial-gradient(circle,#ef8438cc 0%,#f7c84999 35%,#18a68b55 59%,transparent 72%);border-radius:50%}.ru-cloud-map-controls .is-active{background:#d0f2df;color:#12614d}
