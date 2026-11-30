@@ -649,22 +649,33 @@
     body.append(el("h4", "ru-cloud-chat-anchor", "Чат по об'єкту"));
     body.append(btn("↻ Оновити повідомлення",()=>{renderSignedIn();}));
     const messages = el("div", "ru-cloud-messages");
-    for (const message of state.messages) {
-      const line = el("div", "ru-cloud-message");
-      line.append(el("strong", "", message.sender_name + " · " + new Date(message.created_at).toLocaleString("uk-UA")));
-      line.append(el("p", "", message.body));
-      messages.append(line);
-    }
-    if (!state.messages.length) messages.append(el("p", "ru-cloud-muted", "Поки немає повідомлень."));
+    messages.dataset.objectId=obj.id;
+    renderMessages(messages,state.messages);
     body.append(messages); messages.scrollTop=messages.scrollHeight;
     const reply = el("textarea");
     reply.rows = 3; reply.placeholder = "Написати відповідальному менеджеру...";
     body.append(reply);
     const send = btn("Надіслати повідомлення", () => busy(send, async () => {
       await api("POST", "/v1/objects/" + obj.id + "/messages", { body: reply.value });
-      reply.value = ""; renderSignedIn(); notice("Повідомлення надіслано.");
+      reply.value = ""; await refreshChat(obj.id,messages); notice("Повідомлення надіслано.");
     }), "is-primary");
     body.append(send);
+  }
+  function renderMessages(messages,items) {
+    messages.replaceChildren();
+    for (const message of items) {
+      const line = el("div", "ru-cloud-message");
+      line.append(el("strong", "", message.sender_name + " · " + new Date(message.created_at).toLocaleString("uk-UA")));
+      line.append(el("p", "", message.body));
+      messages.append(line);
+    }
+    if (!items.length) messages.append(el("p", "ru-cloud-muted", "Поки немає повідомлень."));
+    messages.scrollTop=messages.scrollHeight;
+  }
+  async function refreshChat(id,messages){
+    const result=await api("GET","/v1/objects/"+id+"/messages");
+    if(!panel.contains(messages)||state.selected!==id)return;
+    state.messages=result.messages||[];renderMessages(messages,state.messages);
   }
   function openPanel() {
     if (!state.opened) {
@@ -764,6 +775,8 @@
         state.notifyCount += response.notifications.length;
         trigger.textContent = "☁ Спільне середовище (" + state.notifyCount + ")";
         notice("Нові повідомлення: " + response.notifications.length);
+        const chat=panel.querySelector(".ru-cloud-messages");
+        if(state.opened&&chat&&state.selected&&response.notifications.some(n=>n.object_id===state.selected)) await refreshChat(state.selected,chat);
       }
     } catch (_) { /* connection can be offline; local interpreter remains usable */ }
     finally { state.polling = false; }

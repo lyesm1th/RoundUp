@@ -2,8 +2,11 @@ name: Build and publish RoundUp Windows
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    paths: ['release-version.txt']
   workflow_dispatch:
+concurrency:
+  group: roundup-stable-release
+  cancel-in-progress: false
 permissions:
   contents: write
 jobs:
@@ -27,6 +30,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "roundup-addon.js invalid" }
           node --check src/RoundUp.UI/roundup-profiles.js
           if ($LASTEXITCODE -ne 0) { throw "RoundUp profiles JavaScript invalid" }
+          node --check src/RoundUp.UI/roundup-cloud.js
+          if ($LASTEXITCODE -ne 0) { throw "Cloud CRM JavaScript invalid" }
           node --check src/RoundUp.UI/roundup-projects.js
           if ($LASTEXITCODE -ne 0) { throw "RoundUp projects JavaScript invalid" }
           if (-not (Get-Content src/RoundUp.UI/roundup-profiles.css -Raw).Contains("grid-template-columns:minmax(0,1fr) 34px 34px")) { throw "Project names may be hidden by full-width action buttons" }
@@ -163,7 +168,8 @@ jobs:
             choco install innosetup -y --no-progress
             if ($LASTEXITCODE -ne 0) { throw "Inno Setup unavailable" }
           }
-          & $iscc '/DAppVersion=6.3.2' 'installer/RoundUp.iss'
+          $version = (Get-Content release-version.txt -Raw).Trim()
+          & $iscc "/DAppVersion=$($version.TrimStart('v'))" 'installer/RoundUp.iss'
           if ($LASTEXITCODE -ne 0) { throw "Inno installer failed" }
           $setup = (Resolve-Path dist/setup/RoundUpSetup-win-x64.exe).Path
           $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait -PassThru
@@ -176,10 +182,12 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item dist/launcher/RoundUpLauncher.exe dist/app/RoundUpLauncher.next.exe
+          $version = (Get-Content release-version.txt -Raw).Trim()
           Compress-Archive -Path dist/app/* -DestinationPath release/RoundUp-App-win-x64.zip -CompressionLevel Optimal
           $hash=(Get-FileHash release/RoundUp-App-win-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
           [ordered]@{
-            version='v6.3.2'
+            version=$version
             archive='RoundUp-App-win-x64.zip'
             executable='RoundUp.exe'
             sha256=$hash
@@ -193,50 +201,56 @@ jobs:
           path: release/
           retention-days: 30
           if-no-files-found: error
-      - name: Publish GitHub Release for launcher auto-updates
-        if: contains(github.event.head_commit.message, '[publish]') || startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
+  deploy-and-publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Ensure this is a new main release
         run: |
-          $tag='v6.3.2'
-          $assetFiles = @(
-            'release/RoundUp-App-win-x64.zip',
-            'release/roundup-update.json',
-            'release/RoundUpLauncher.exe',
-            'release/RoundUpSetup-win-x64.exe'
-          )
-          $exists = $false
-          for ($attempt = 1; $attempt -le 6; $attempt++) {
-            gh release view $tag --json tagName *> $null
-            if ($LASTEXITCODE -eq 0) { $exists = $true; break }
-            gh release create $tag --draft --title 'RoundUp 6.3.2 — Windows' --notes 'Оригінальний GeoZamir 5.5 без змін. Стабільне позначення ділянок і секторів за менеджером і датою, видимий інструмент ручного малювання маршрутів на карті, збереження GPS/фото і кошик проєктів.' --target $env:GITHUB_SHA
-            if ($LASTEXITCODE -eq 0) { $exists = $true; break }
-            Start-Sleep -Seconds (5 * $attempt)
-          }
-          if (!$exists) { throw "Cannot create or open release $tag" }
-          foreach ($file in $assetFiles) {
-            $name = [IO.Path]::GetFileName($file)
-            $uploaded = $false
-            for ($attempt = 1; $attempt -le 6; $attempt++) {
-              $assetInfo = gh release view $tag --json assets | ConvertFrom-Json
-              $found = @($assetInfo.assets | Where-Object { $_.name -eq $name -and $_.size -gt 0 })
-              if ($LASTEXITCODE -eq 0 -and $found.Count -gt 0) {
-                Write-Host "Already uploaded: $name"
-                $uploaded = $true
-                break
-              }
-              gh release upload $tag $file
-              if ($LASTEXITCODE -eq 0) { $uploaded = $true; break }
-              Write-Warning "Retrying missing release asset: $name, attempt $attempt"
-              Start-Sleep -Seconds (5 * $attempt)
-            }
-            if (!$uploaded) { throw "Could not upload $name" }
-          }
-          $published = $false
-          for ($attempt = 1; $attempt -le 6; $attempt++) {
-            gh release edit $tag --draft=false --latest
-            if ($LASTEXITCODE -eq 0) { $published = $true; break }
-            Start-Sleep -Seconds (5 * $attempt)
-          }
-          if (!$published) { throw "Could not publish completed release $tag" }
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main"
+          tag=$(cat release-version.txt | tr -d '\r\n')
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite"
+            exit 1
+          fi
+      - name: Validate and migrate CRM API (additive)
+        working-directory: cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          node --test tests/worker.test.mjs
+          python3 -c "import sqlite3; sqlite3.connect(':memory:').executescript(open('schema.sql',encoding='utf-8').read())"
+          npm install --no-audit --no-fund --no-package-lock
+          node prepare-deployment.mjs
+          npx wrangler d1 execute roundup-shared --remote --file=./schema.sql
+          npx wrangler deploy --keep-vars
+      - uses: actions/download-artifact@v4
+        with:
+          name: RoundUp-Installer-and-App-win-x64
+          path: release
+      - name: Publish verified Windows release through stable launcher
+        run: |
+          set -euo pipefail
+          tag=$(cat release-version.txt | tr -d '\r\n')
+          python3 - <<'PY'
+          import hashlib,json,pathlib
+          root=pathlib.Path('release')
+          m=json.loads((root/'roundup-update.json').read_text(encoding='utf-8-sig'))
+          assert m['version']==pathlib.Path('release-version.txt').read_text().strip()
+          with (root/m['archive']).open('rb') as f:
+              assert hashlib.file_digest(f,'sha256').hexdigest()==m['sha256'].lower()
+          PY
+          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — CRM об’їздів" --notes "Спільна робоча база з авторизацією, профілі, дашборд, статуси, чат, календар планування, повторні виїзди, Shift-маршрут Google Maps. Лаунчер оновлюється при першому запуску нової програми зі штатної папки. Локальні дані та оригінальний GeoZamir збережені. Фото, маршрути й території залишаються локальними; повна багатокомп’ютерна перевірка триває."
+          gh release edit "$tag" --draft=false --latest

@@ -2,17 +2,6 @@ name: Deploy RoundUp shared API (Cloudflare)
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - feature/shared-workspace-phase1
-      - main
-    paths:
-      - "cloudflare/src/worker.mjs"
-      - "cloudflare/schema.sql"
-      - "cloudflare/prepare-deployment.mjs"
-      - "cloudflare/wrangler.jsonc.example"
-      - "cloudflare/package.json"
-      - ".github/workflows/deploy-roundup-shared.yml"
 
 permissions:
   contents: read
@@ -78,4 +67,4 @@ jobs:
           echo "### RoundUp API deployed" >> "$GITHUB_STEP_SUMMARY"
           echo "Worker: roundup-workspace-api" >> "$GITHUB_STEP_SUMMARY"
           echo "D1: roundup-shared" >> "$GITHUB_STEP_SUMMARY"
-          echo "The desktop client is not yet connected. No ZIP archives or desktop data were modified." >> "$GITHUB_STEP_SUMMARY"
+          echo "The desktop client uses this Worker. No ZIP archives or desktop data were modified." >> "$GITHUB_STEP_SUMMARY"

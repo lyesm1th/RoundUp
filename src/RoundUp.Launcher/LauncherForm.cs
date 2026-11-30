@@ -324,6 +324,11 @@ internal sealed class LauncherForm : Form
             await CheckAsync();
             return;
         }
+        if (Process.GetProcessesByName("RoundUp").Any())
+        {
+            MessageBox.Show("Спочатку закрийте відкрите вікно RoundUp, щоб запустити нову сесію.", "RoundUp — запуск", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         try
         {
             var start = new ProcessStartInfo
