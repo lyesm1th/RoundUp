@@ -25,6 +25,11 @@ internal sealed class WorkspaceBridge
     private static bool _localOnly;
     private static string? _actorId;
     private static readonly object QueueLock = new();
+    private static readonly byte[] PhotoEntropy = Encoding.UTF8.GetBytes("RoundUp.Workspace.PhotoCache.v1");
+    private static readonly Dictionary<string,DateTime> PhotoGrants = new();
+    private static DateTime _lastCachePrune = DateTime.MinValue;
+    private static readonly object PhotoLock = new();
+    private const long PhotoCacheLimit = 512L * 1024 * 1024;
     private static readonly byte[] QueueEntropy = Encoding.UTF8.GetBytes("RoundUp.Workspace.ImportQueue.v1");
 
     internal static bool HasStartupSession => _sessionInitialized;
@@ -199,6 +204,7 @@ internal sealed class WorkspaceBridge
                 catch (IOException) { throw new WorkspaceError(500, "Не вдалося видалити локальний ключ."); }
                 catch (UnauthorizedAccessException) { throw new WorkspaceError(500, "Немає доступу до локального ключа."); }
                 _token = null; _actorId = null; _localOnly = false;
+                lock (PhotoLock) PhotoGrants.Clear();
                 return new { signedIn = false };
 
             case "queuePut":
@@ -218,7 +224,30 @@ internal sealed class WorkspaceBridge
                     path.StartsWith("/v1/setup", StringComparison.Ordinal) || path.StartsWith("/v1/login", StringComparison.Ordinal))
                     throw new WorkspaceError(400, "Недозволений шлях API.");
                 JsonElement? payload = root.TryGetProperty("body", out var bodyElement) ? bodyElement : null;
-                return await ApiAsync(method, path, payload, _token, null);
+                var session = _token;
+                var actor = _actorId;
+                if (method == "GET" && TryPhotoPath(path, out var visitId, out var photoId))
+                {
+                    bool force = root.TryGetProperty("force", out var fresh) && fresh.ValueKind == JsonValueKind.True;
+                    return await CachedPhotoAsync(path, visitId, photoId, session, actor, force);
+                }
+                var result = await ApiAsync(method, path, payload, session, null);
+                if (method == "GET" && actor is not null && _actorId == actor && _token == session &&
+                    System.Text.RegularExpressions.Regex.IsMatch(path, @"^/v1/objects/[0-9a-fA-F-]{36}/visits$") &&
+                    result.TryGetProperty("visits", out var visits) && visits.ValueKind == JsonValueKind.Array)
+                {
+                    lock (PhotoLock)
+                    {
+                        foreach (var entry in visits.EnumerateArray())
+                        {
+                            var visit = entry.GetProperty("id").GetString();
+                            if (Guid.TryParseExact(visit,"D",out var parsed))
+                                PhotoGrants[actor+"/"+parsed.ToString("D")] = DateTime.UtcNow.AddMinutes(10);
+                        }
+                        foreach(var expired in PhotoGrants.Where(x=>x.Value<DateTime.UtcNow).Select(x=>x.Key).ToArray()) PhotoGrants.Remove(expired);
+                    }
+                }
+                return result;
 
             default:
                 throw new WorkspaceError(400, "Невідома команда спільного середовища.");
@@ -282,6 +311,91 @@ internal sealed class WorkspaceBridge
                 catch { throw new WorkspaceError(500, "Пошкоджено локальний запис черги. Оригінальні архіви залишилися на диску."); }
             }
             return new { items=results, count=paths.Length, nextAfter=selected.Length>50?Path.GetFileNameWithoutExtension(selected[49]):null };
+        }
+    }
+
+
+    private static bool TryPhotoPath(string path, out string visit, out string? photo)
+    {
+        visit="";photo=null;
+        var parts=path.Split('/');
+        if(parts.Length is not (5 or 6)||parts[0]!=""||parts[1]!="v1"||parts[2]!="visits"||parts[4]!="photos"||
+           !Guid.TryParseExact(parts[3],"D",out var visitGuid))return false;
+        visit=visitGuid.ToString("D");
+        if(parts.Length==6){if(!Guid.TryParseExact(parts[5],"D",out var photoGuid))return false;photo=photoGuid.ToString("D");}
+        return true;
+    }
+    private string PhotoRoot => Path.Combine(Path.GetDirectoryName(_tokenFile)!, "photo-cache-v1");
+
+    private async Task<JsonElement> CachedPhotoAsync(string path,string visit,string? photo,string token,string? actor,bool force)
+    {
+        if(!Guid.TryParseExact(actor,"D",out var actorGuid))return await ApiAsync("GET",path,null,token,null);
+        string key=actor+"/"+visit;
+        bool granted;
+        lock(PhotoLock) granted=PhotoGrants.TryGetValue(key,out var until)&&until>DateTime.UtcNow;
+        var directory=Path.Combine(PhotoRoot,actorGuid.ToString("D"),visit);
+        var file=Path.Combine(directory,(photo??"manifest")+".dat");
+        if(granted&&!force)
+        {
+            try
+            {
+                if(File.Exists(file)&&new FileInfo(file).Length<=12L*1024*1024)
+                {
+                    // Photo objects are immutable; only the list can change. Empty lists expire faster.
+                    var plain=ProtectedData.Unprotect(File.ReadAllBytes(file),PhotoEntropy,DataProtectionScope.CurrentUser);
+                    try
+                    {
+                        using var doc=JsonDocument.Parse(plain);
+                        var value=doc.RootElement;
+                        var stored=value.GetProperty("stored").GetDateTime();
+                        var data=value.GetProperty("data");
+                        var lifetime=photo is not null?TimeSpan.MaxValue:
+                            TimeSpan.FromMinutes(data.GetProperty("photos").GetArrayLength()==0?1:5);
+                        if(DateTime.UtcNow-stored<lifetime&&_token==token&&_actorId==actor)
+                        {
+                            try{File.SetLastAccessTimeUtc(file,DateTime.UtcNow);}catch{}
+                            return data.Clone();
+                        }
+                    }
+                    finally{CryptographicOperations.ZeroMemory(plain);}
+                }
+            }
+            catch{ /* Corrupt/evicted cache is never a substitute for the server. */ }
+        }
+        var result=await ApiAsync("GET",path,null,token,null);
+        if(_token!=token||_actorId!=actor)throw new WorkspaceError(401,"Сесія змінилася.");
+        try
+        {
+            Directory.CreateDirectory(directory);
+            var bytes=JsonSerializer.SerializeToUtf8Bytes(new{stored=DateTime.UtcNow,data=result});
+            try
+            {
+                if(bytes.Length<=12*1024*1024)
+                {
+                    var encrypted=ProtectedData.Protect(bytes,PhotoEntropy,DataProtectionScope.CurrentUser);
+                    var temp=file+"."+Guid.NewGuid().ToString("N")+".tmp";
+                    try{File.WriteAllBytes(temp,encrypted);File.Move(temp,file,true);}
+                    finally{if(File.Exists(temp))File.Delete(temp);}
+                }
+            }finally{CryptographicOperations.ZeroMemory(bytes);}
+            PrunePhotos();
+        }catch{ /* Full disk or cache failure does not prevent viewing authorized photos. */ }
+        return result;
+    }
+    private void PrunePhotos()
+    {
+        lock(PhotoLock)
+        {
+            if(DateTime.UtcNow-_lastCachePrune<TimeSpan.FromMinutes(2))return;
+            _lastCachePrune=DateTime.UtcNow;
+            var files=new DirectoryInfo(PhotoRoot).EnumerateFiles("*.dat",SearchOption.AllDirectories)
+                .OrderBy(f=>f.LastAccessTimeUtc).ToArray();
+            long size=files.Sum(f=>f.Length);
+            foreach(var file in files)
+            {
+                if(size<=PhotoCacheLimit)break;
+                try{long length=file.Length;file.Delete();size-=length;}catch{}
+            }
         }
     }
 

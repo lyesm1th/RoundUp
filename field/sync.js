@@ -48,13 +48,36 @@ async function pendingCount(){
  if(!user)return 0;
  return (await all()).filter(x=>x.owner===user.id&&!x.done).reduce((sum,x)=>sum+x.items.length,0);
 }
-async function drain(){
- if(!user||!token||busy)return;
+
+async function cloudCopy(blob){
+ if(!blob||blob.size<=300*1024)return blob;
+ let bitmap;
+ try{
+  if(window.createImageBitmap)bitmap=await createImageBitmap(blob);
+  if(!bitmap)throw Error("No image decoder");
+  const max=1280,scale=Math.min(1,max/Math.max(bitmap.width,bitmap.height));
+  const canvas=document.createElement("canvas");
+  canvas.width=Math.max(1,Math.round(bitmap.width*scale));canvas.height=Math.max(1,Math.round(bitmap.height*scale));
+  canvas.getContext("2d",{alpha:false}).drawImage(bitmap,0,0,canvas.width,canvas.height);
+  let best=blob;
+  for(const q of [.76,.65,.54,.44]){
+   const copy=await new Promise(resolve=>canvas.toBlob(resolve,"image/jpeg",q));
+   if(copy&&copy.size<best.size)best=copy;
+   if(best.size<=300*1024)break;
+  }
+  return best;
+ }catch{return blob;}finally{bitmap?.close?.();}
+}
+let retryAt=0,retryDelay=60000;
+
+async function drain(force=false){
+ if(!user||!token||busy||!navigator.onLine||(!force&&Date.now()<retryAt))return;
  const actor=user.id,session=token;busy=true;lastError="";
  const current=()=>user?.id===actor&&token===session;
  try{
   const jobs=(await all()).filter(x=>x.owner===actor&&!x.done);
   lastCount=jobs.reduce((sum,x)=>sum+x.items.length,0);
+  if(!jobs.length){retryAt=0;retryDelay=60000;return;}
   let failed=0;
   // Send GPS and notes for the entire route first, even if R2 is unavailable.
   for(const job of jobs){
@@ -80,8 +103,9 @@ async function drain(){
      if(!current())return;
      showStatus("Передаємо фотографії · "+lastCount+" незавершених точок");
      try{
-      await call("/v1/visits/"+item.receipt.visitId+"/photos/"+photo.id,"PUT",photo.blob,session);
-      photo.sent=true;photo.blob=null;await put(job);
+      if(!photo.cloudPrepared){photo.cloudBlob=await cloudCopy(photo.blob);photo.cloudPrepared=true;await put(job);}
+      await call("/v1/visits/"+item.receipt.visitId+"/photos/"+photo.id,"PUT",photo.cloudBlob,session);
+      photo.sent=true;photo.blob=null;photo.cloudBlob=null;await put(job);
      }catch(error){
       if(error.status===401||error.status===429||!error.status||error.status>=500)throw error;
       failed++;lastError=error.message;
@@ -93,9 +117,11 @@ async function drain(){
   }
   lastCount=await pendingCount();
   if(lastCount||failed)showStatus("GPS передано для підтверджених точок; залишилось "+lastCount+" незавершених записів. "+lastError,true);
-  else showStatus("Усі готові звіти цього акаунта синхронізовано.");
+  else {retryAt=0;retryDelay=60000;showStatus("Усі готові звіти цього акаунта синхронізовано.");}
+  if(lastCount){retryAt=Date.now()+retryDelay;retryDelay=Math.min(retryDelay*2,1800000);}
  }catch(error){
   lastError=error.message;
+  retryAt=Date.now()+(error.status===507?1800000:retryDelay);retryDelay=Math.min(retryDelay*2,1800000);
   if(error.status===401){token=null;user=null;render();showStatus("Сесія завершена. Увійди знову; чергу збережено.",true);}
   else {lastCount=await pendingCount().catch(()=>lastCount);showStatus("У черзі: "+lastCount+" · "+lastError+". Непередані дані та фото залишилися на пристрої.",true);}
  }finally{busy=false;}
@@ -132,7 +158,7 @@ function init(){
  const password=el("input");password.type="password";password.autocomplete="current-password";password.placeholder="Пароль";password.required=true;password.maxLength=128;
  const u=el("label","Логін"),p=el("label","Пароль");u.append(username);p.append(password);
  const sign=el("button","Увійти","btn btn-dark");sign.type="submit";loginForm.append(u,p,sign);account.append(loginForm);
- actions=el("div",undefined,"field-actions");const retry=el("button","Синхронізувати зараз","btn btn-soft");retry.type="button";retry.onclick=()=>void drain();
+ actions=el("div",undefined,"field-actions");const retry=el("button","Синхронізувати зараз","btn btn-soft");retry.type="button";retry.onclick=()=>void drain(true);
  const logout=el("button","Вийти","btn btn-outline");logout.type="button";logout.onclick=async()=>{
   if(busy){showStatus("Спочатку заверши поточну передачу або дочекайся повідомлення про помилку.");return;}
   const session=token;user=null;token=null;render();showStatus("Вийшли. Незавершені звіти залишились у черзі свого акаунта.");
@@ -149,7 +175,7 @@ function init(){
    void drain();
   }catch(error){showStatus(error.message,true);}finally{sign.disabled=false;}
  };
- render();window.addEventListener("online",()=>void drain());setInterval(()=>void drain(),30000);
+ render();window.addEventListener("online",()=>void drain(true));setInterval(()=>{if(lastCount>0)void drain();},60000);
 }
 window.RoundUpFieldSync={init,queueReport};
 })();

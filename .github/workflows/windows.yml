@@ -280,7 +280,7 @@ jobs:
           with (root/m['archive']).open('rb') as f:
               assert hashlib.file_digest(f,'sha256').hexdigest()==m['sha256'].lower()
           PY
-          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Спільна карта та синхронізація" --notes "Звичайні GPS-мітки, групування, фільтр менеджерів, локальна та спільна карта, автоматичний імпорт нових архівів менеджера із захищеної черги, історія повторних виїздів. Польовий журнал інтегрований через API; фото потребують доступного приватного R2."
+          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Економний режим" --notes "Захищений локальний кеш фотографій, рідші фонові запити, обмеження R2 для RoundUp 8 ГБ з чергою при досягненні ліміту, стиснення хмарних копій польових фото без зміни ZIP. Наявні дані та фото збережено."
           gh release edit "$tag" --draft=false --latest
 
   ui-only:
@@ -343,3 +343,25 @@ jobs:
           tag=$(tr -d '\r\n' < release-version.txt)
           gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp 6.4.4 — Фото та примітки виїздів" --notes "Фото останнього виїзду автоматично відкриваються в картці об’єкта. Примітка відображається під відповідною групою фотографій. Історія виїздів завантажує фото автоматично; клік збільшує знімок. Нативний лаунчер та інсталятор повторно використані з 6.4.3; сервер і наявні дані не змінено."
           gh release edit "$tag" --draft=false --latest
+
+  field-economy:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[eco-release]')
+    needs: deploy-and-publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Publish optimized field app
+        working-directory: cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          node --check ../field/sync.js
+          node --check ../field/sw.js
+          npm install --no-audit --no-fund --no-package-lock
+          npx wrangler deploy --config field-worker.jsonc

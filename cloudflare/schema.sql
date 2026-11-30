@@ -145,3 +145,22 @@ CREATE TABLE IF NOT EXISTS import_receipts (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_import_receipts_object ON import_receipts(object_id);
+
+CREATE TABLE IF NOT EXISTS photo_budget (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  ready INTEGER NOT NULL DEFAULT 0 CHECK(ready IN(0,1)),
+  init_token TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  used_bytes INTEGER NOT NULL DEFAULT 0 CHECK(used_bytes>=0)
+);
+CREATE TABLE IF NOT EXISTS photo_reservations (
+  storage_key TEXT PRIMARY KEY,
+  size_bytes INTEGER NOT NULL CHECK(size_bytes>0),
+  created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS photo_budget_guard BEFORE INSERT ON photo_reservations
+WHEN NOT EXISTS(SELECT 1 FROM photo_reservations WHERE storage_key=NEW.storage_key)
+ AND NOT EXISTS(SELECT 1 FROM photo_budget WHERE id=1 AND ready=1 AND used_bytes+NEW.size_bytes<=8000000000)
+BEGIN SELECT RAISE(ABORT,'ROUNDUP_PHOTO_BUDGET'); END;
+CREATE TRIGGER IF NOT EXISTS photo_budget_count AFTER INSERT ON photo_reservations
+BEGIN UPDATE photo_budget SET used_bytes=used_bytes+NEW.size_bytes WHERE id=1; END;

@@ -67,7 +67,7 @@
     if (answer.ok) waiter.resolve(answer.data);
     else { const error = new Error(answer.error || "Сервер недоступний"); error.status=answer.status; waiter.reject(error); }
   });
-  const api = (method, path, body) => request("api", { method, path, body });
+  const api = (method, path, body, force=false) => request("api", { method, path, body, force });
 
   const trigger = btn("☁ Спільне середовище", () => {
     tools.hidden = true;
@@ -346,7 +346,7 @@
   }
   const localLinks=new Map();
   window.RoundUpCloud.onArchiveImported=onArchiveImported;
-  setInterval(()=>{void drainQueue();},30000);
+  setInterval(()=>{if(queuedCount>0)void drainQueue();},120000);
   window.addEventListener("online",()=>{void drainQueue();});
 
   async function showDashboard() {
@@ -376,6 +376,12 @@
         const row=el("div","ru-cloud-metric");row.append(el("span","",m.display_name+(m.active?"":" · заблоковано")),el("strong","",m.points+" GPS / "+m.objects+" об'єктів"));body.append(row);
       }
       body.append(el("p","ru-cloud-muted","Показники спільної бази. Об'єкт з кількома відповідальними рахується один раз у загальній кількості та у кожного призначеного менеджера."));
+      if(state.user?.role==="admin"){
+        const usage=d.photoBudget;
+        body.append(el("h4","","Хмарні фотографії · економний режим"));
+        if(usage){const percent=Math.min(100,Math.round(100*usage.usedBytes/usage.limitBytes));body.append(el("p","", (usage.usedBytes/1e9).toFixed(3)+" / "+(usage.limitBytes/1e9)+" ГБ (використано або зарезервовано) · "+percent+"%"));const track=el("div","ru-cloud-track"),fill=el("div","ru-cloud-fill "+(percent>=85?"stage-follow_up":"stage-completed"));fill.style.width=percent+"%";track.append(fill);body.append(track);if(percent>=85)body.append(el("p","ru-cloud-overdue","Сховище наближається до внутрішнього ліміту."));}
+        else body.append(el("p","ru-cloud-muted","Обсяг буде визначено при першому новому завантаженні фото."));
+      }
       body.append(btn("Оновити",showDashboard));
     } catch(error){notice(error.message,true);body.replaceChildren();}
   }
@@ -681,9 +687,9 @@
     }
     const current=()=>panel.contains(body)&&panel.contains(card);
     const photoPath="/v1/visits/"+visit.id+"/photos";
-    function cached(path){
+    function cached(path,force=false){
       if(!cache.has(path)){
-        const pending=api("GET",path).catch(error=>{cache.delete(path);throw error;});
+        const pending=api("GET",path,undefined,force).catch(error=>{cache.delete(path);throw error;});
         cache.set(path,pending);
       }
       return cache.get(path);
@@ -693,8 +699,8 @@
       if(loading||(!force&&loaded)||!current())return;
       loading=true;status.hidden=false;status.textContent="Завантаження фотографій…";photos.replaceChildren();
       try{
-        if(force)for(const key of cache.keys())if(key===photoPath||key.startsWith(photoPath+"/"))cache.delete(key);
-        const result=await cached(photoPath);
+        if(force)cache.delete(photoPath);
+        const result=await cached(photoPath,force);
         if(!current())return;
         const list=result.photos||[];
         if(!list.length){status.textContent="Спільних фото поки немає.";loaded=true;return;}
@@ -982,22 +988,23 @@
 
   // Refresh authorized cloud objects and revocations while the app stays open.
   // Local ZIP/route renderers are not affected by network outages.
-  let refreshingObjects = false;
+  let refreshingObjects = false, lastObjectRefresh=0;
   setInterval(async () => {
-    if (!state.user || refreshingObjects) return;
-    refreshingObjects = true;
+    if (!state.user || refreshingObjects || Date.now()-lastObjectRefresh<(document.hidden?300000:120000)) return;
+    lastObjectRefresh=Date.now();refreshingObjects = true;
     try { await loadObjects(); }
     catch (error) {
       if(error.status===401||error.status===403){state.user=null;state.objects=[];state.users=[];state.selected=null;state.routeIds=[];syncPins();if(state.opened)renderSignedOut(true);}
       /* retain the last known map during a network outage, not after explicit revocation */
     }
     finally { refreshingObjects = false; }
-  }, 60000);
+  }, 30000);
 
-  // Poll notifications only after login; native Windows notifications can be added separately.
+  // Poll notifications only after login; reduce background requests.
+  let lastNotificationPoll=0;
   setInterval(async () => {
-    if (!state.user || state.polling) return;
-    state.polling = true;
+    if (!state.user || state.polling || Date.now()-lastNotificationPoll<(document.hidden?300000:90000)) return;
+    lastNotificationPoll=Date.now();state.polling = true;
     try {
       let path = "/v1/notifications?after=" + encodeURIComponent(state.notificationAfter);
       if (state.notificationAfterId) path += "&afterId=" + encodeURIComponent(state.notificationAfterId);

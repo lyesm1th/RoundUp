@@ -35,16 +35,18 @@ if (template.name !== "roundup-workspace-api" || template.d1_databases?.length !
   throw new Error("Unexpected RoundUp Worker configuration template");
 }
 template.d1_databases[0].database_id = databaseId;
-// Only provision R2 if the account already supports it. Never enable billing or publish a bucket.
-try {
-  const bucket="roundup-field-photos";
-  let raw=JSON.parse(wrangler("r2","bucket","list","--json"));
-  let rows=Array.isArray(raw)?raw:raw.buckets||raw.result?.buckets||raw.result;
-  if(!Array.isArray(rows))throw Error("Unexpected R2 list format");
-  if(!rows.some(x=>x.name===bucket))wrangler("r2","bucket","create",bucket);
-  template.r2_buckets=[{binding:"PHOTOS",bucket_name:bucket}];
-  console.log("Private R2 photo binding configured.");
-} catch { console.log("::warning::R2 unavailable; GPS synchronization remains available; photos stay in the field queue."); }
+// Existing private bucket: fail closed rather than accidentally removing the binding.
+const bucket="roundup-field-photos";
+const r2base="https://api.cloudflare.com/client/v4/accounts/"+encodeURIComponent(process.env.CLOUDFLARE_ACCOUNT_ID)+"/r2/buckets";
+async function r2(path,method="GET",body){
+ const res=await fetch(r2base+path,{method,headers:{Authorization:"Bearer "+process.env.CLOUDFLARE_API_TOKEN,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
+ const result=await res.json();return {ok:res.ok&&result.success,status:res.status,codes:(result.errors||[]).map(e=>e.code)};
+}
+let found=await r2("/"+bucket);
+if(found.status===404){const created=await r2("","POST",{name:bucket});if(!created.ok)throw Error("R2 create HTTP "+created.status+" codes "+created.codes.join(","));found=await r2("/"+bucket);}
+if(!found.ok)throw Error("R2 access HTTP "+found.status+" codes "+found.codes.join(","));
+template.r2_buckets=[{binding:"PHOTOS",bucket_name:bucket}];
+console.log("Private R2 photo binding configured.");
 writeFileSync("wrangler.jsonc", JSON.stringify(template, null, 2) + "\n");
 if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, "database_created=" + created + "\n");
 console.log("D1 binding configured for " + dbName + (created ? " (new database)" : " (existing database)") + ".");

@@ -422,7 +422,8 @@ async function dashboard(db,user) {
   const totals=await db.prepare("SELECT COUNT(*) AS objects,COALESCE(SUM(CASE WHEN o.lat IS NOT NULL AND o.lon IS NOT NULL THEN 1 ELSE 0 END),0) AS gps_points,COALESCE(SUM(CASE WHEN EXISTS(SELECT 1 FROM visits v WHERE v.object_id=o.id) THEN 1 ELSE 0 END),0) AS visited_objects,COALESCE(SUM((SELECT COUNT(*) FROM visits v WHERE v.object_id=o.id)),0) AS visits,COALESCE(SUM(CASE WHEN o.status='pending' THEN 1 ELSE 0 END),0) AS pending FROM objects o WHERE "+visible).bind(...params).first();
   const stages=await db.prepare("SELECT COALESCE(c.stage,'new') AS stage,COUNT(*) AS count FROM objects o LEFT JOIN object_crm c ON c.object_id=o.id WHERE "+visible+" GROUP BY COALESCE(c.stage,'new')").bind(...params).all();
   const managers=await db.prepare("SELECT u.id,u.display_name,u.active,COUNT(DISTINCT CASE WHEN o.lat IS NOT NULL AND o.lon IS NOT NULL THEN o.id END) AS points,COUNT(DISTINCT o.id) AS objects FROM users u LEFT JOIN object_access a ON a.user_id=u.id LEFT JOIN objects o ON o.id=a.object_id WHERE u.role='manager' AND (?='admin' OR u.id=?) GROUP BY u.id,u.display_name,u.active ORDER BY u.display_name").bind(user.role,user.id).all();
-  return respond({totals:totals||{},stages:stages.results||[],managers:managers.results||[]});
+  const photoBudget=user.role==="admin"?await db.prepare("SELECT ready,used_bytes FROM photo_budget WHERE id=1").first():null;
+  return respond({totals:totals||{},stages:stages.results||[],managers:managers.results||[],photoBudget:photoBudget?.ready?{usedBytes:photoBudget.used_bytes,limitBytes:PHOTO_BUDGET}:null});
 }
 async function listPlans(db,user,url) {
   const month=url.searchParams.get("month")||"";
@@ -557,6 +558,43 @@ function photoBase64(bytes){
  for(let i=0;i<bytes.length;i+=8192)text+=String.fromCharCode(...bytes.subarray(i,i+8192));
  return btoa(text);
 }
+
+const PHOTO_BUDGET=8000000000;
+async function photoBudgetReady(db,bucket){
+ const existing=await db.prepare("SELECT ready FROM photo_budget WHERE id=1").first();
+ if(existing?.ready)return;
+ const token=randomId(),date=now(),stale=new Date(Date.now()-5*60000).toISOString();
+ const lock=await db.prepare("INSERT INTO photo_budget(id,ready,init_token,started_at,used_bytes) VALUES(1,0,?,?,0) ON CONFLICT(id) DO UPDATE SET init_token=excluded.init_token,started_at=excluded.started_at WHERE photo_budget.ready=0 AND photo_budget.started_at<?").bind(token,date,stale).run();
+ if(!lock.meta.changes)bad(503,"Перевіряємо обсяг R2. Фото залишено в черзі.");
+ try{
+  let cursor,bytes=0,pages=0;
+  for(;;){
+   if(++pages>30)bad(503,"Потрібна ручна перевірка великого сховища; завантаження призупинено.");
+   const result=await bucket.list({limit:1000,...(cursor?{cursor}:{})});
+   for(const item of result.objects)bytes+=item.size;
+   if(!result.truncated||bytes>=PHOTO_BUDGET)break;
+   if(!result.cursor||result.cursor===cursor)bad(503,"Не вдалося перевірити обсяг R2.");
+   cursor=result.cursor;
+  }
+  const ready=await db.prepare("UPDATE photo_budget SET ready=1,used_bytes=? WHERE id=1 AND init_token=? AND ready=0").bind(bytes,token).run();
+  if(!ready.meta.changes)bad(503,"Перевірка обсягу ще триває.");
+ }catch(error){
+  await db.prepare("DELETE FROM photo_budget WHERE id=1 AND ready=0 AND init_token=?").bind(token).run().catch(()=>{});
+  throw error;
+ }
+}
+async function reservePhoto(db,bucket,key,size){
+ await photoBudgetReady(db,bucket);
+ try{
+  await db.prepare("INSERT INTO photo_reservations(storage_key,size_bytes,created_at) VALUES(?,?,?) ON CONFLICT(storage_key) DO NOTHING").bind(key,size,now()).run();
+ }catch(error){
+  if(String(error).includes("ROUNDUP_PHOTO_BUDGET"))bad(507,"Досягнуто внутрішнього ліміту R2 8 ГБ. Фото збережено в локальній черзі.");
+  throw error;
+ }
+ const reservation=await db.prepare("SELECT size_bytes FROM photo_reservations WHERE storage_key=?").bind(key).first();
+ if(!reservation||reservation.size_bytes<size)bad(409,"Розмір фото змінився після резервування.");
+}
+
 async function visitPhotos(db,env,request,user,visitId,photoId,method){
  const visit=await db.prepare("SELECT id,object_id,manager_id FROM visits WHERE id=?").bind(visitId).first();
  if(!visit)bad(404,"Виїзд не знайдено");
@@ -580,6 +618,7 @@ async function visitPhotos(db,env,request,user,visitId,photoId,method){
    try{for(;;){const {value,done}=await reader.read();if(done)break;length+=value.byteLength;if(length>MAX_PHOTO){await reader.cancel();bad(413,"Фото більше 8 МБ");}chunks.push(value);}}finally{reader.releaseLock();}
    const bytes=new Uint8Array(length);let offset=0;for(const c of chunks){bytes.set(c,offset);offset+=c.byteLength;}
    const mime=photoMime(bytes);if(!mime)bad(415,"Підтримуються JPEG, PNG, WebP");
+   await reservePhoto(db,env.PHOTOS,key,length);
    await env.PHOTOS.put(key,bytes,{httpMetadata:{contentType:mime},customMetadata:{owner:user.id}});
    return respond({photoId},201);
  }
