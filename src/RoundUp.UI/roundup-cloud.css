@@ -107,3 +107,14 @@
 .ru-cloud-pin.is-routed {background:#0f766e;border-color:#b4f0d6}
 .ru-cloud-visit-badge {position:absolute;top:-8px;right:-8px;background:#fff;color:#6030a1;border:1px solid #895ad2;min-width:19px;height:19px;border-radius:50%;display:grid;place-items:center;font-size:10px;font-weight:800;box-shadow:0 1px 4px #26375150}
 .ru-cloud-panel a.ru-cloud-btn {text-decoration:none;margin:5px 4px 5px 0}
+
+.ru-cloud-backdrop.ru-cloud-object-window{align-items:center;justify-content:center;padding:18px;box-sizing:border-box}
+.ru-cloud-object-window .ru-cloud-panel{width:min(850px,100%);height:min(830px,calc(100vh - 36px));border:1px solid #d1e4e7;border-radius:18px;box-shadow:0 20px 65px #0b263765}
+.ru-cloud-object-meta{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 18px;font-size:12px}
+.ru-cloud-object-meta>*{padding:7px 10px;border-radius:8px;background:#eaf3f2}
+.ru-cloud-object-tabs{display:flex;flex-wrap:wrap;gap:7px;border-bottom:1px solid #d1e4e7;padding:10px 0;margin-bottom:14px}
+.ru-cloud-object-tabs .is-active{background:#a8efcb;color:#06483d;border-color:#60b9a1}
+.ru-cloud-object-section[hidden],.ru-cloud-local-link[hidden]{display:none!important}
+.ru-cloud-object-section .ru-cloud-btn{margin:4px 5px 4px 0}
+.ru-local-object-shade{position:fixed;inset:0;z-index:39;display:grid;place-items:center;padding:18px;background:#103c3977}
+.ru-local-object-shade #inspector{position:relative!important;inset:auto!important;width:min(900px,100%)!important;height:min(840px,calc(100vh - 36px));display:block!important;overflow:auto;border:1px solid #d1e4e7;border-radius:18px;box-shadow:0 20px 60px #103c3966}

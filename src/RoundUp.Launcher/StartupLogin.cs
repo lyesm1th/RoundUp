@@ -18,7 +18,7 @@ internal static class StartupAuth
     private static readonly Uri BaseUri = new("https://roundup-workspace-api.moriarty-soa.workers.dev");
     private static readonly HttpClient Client = new() { Timeout = TimeSpan.FromSeconds(18) };
     private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("RoundUp.Workspace.UserToken.v1");
-    private static string TokenFile => Path.Combine(AppPaths.Root, "settings", "workspace-token.dat");
+    private static string TokenFile => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RoundUp", "settings", "workspace-token.dat");
 
     internal static bool IsToken(string? value) =>
         value is { Length: 67 } && value.StartsWith("ru_", StringComparison.Ordinal) &&
@@ -99,7 +99,7 @@ internal sealed class StartupLogin : Form
     private string? savedToken;
     internal LaunchSession? Session { get; private set; }
 
-    internal StartupLogin()
+    internal StartupLogin(Action<string>? log = null)
     {
         Text="RoundUp — вхід";
         ClientSize=new Size(416,490);
@@ -126,7 +126,7 @@ internal sealed class StartupLogin : Form
         resume.Click+=async (_,_)=>await ResumeAsync();
         local.Click+=(_,_)=> {Session=new LaunchSession(null);DialogResult=DialogResult.OK;Close();};
         Shown+=async (_,_)=> {
-            LauncherLog.Write("ui-shown: startup login");
+            log?.Invoke("ui-shown: startup login");
             savedToken=StartupAuth.ReadSaved();
             if(savedToken is null)return;
             remember.Checked=true;

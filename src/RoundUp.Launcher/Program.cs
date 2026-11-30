@@ -25,7 +25,7 @@ internal static class Program
             LauncherLog.Write("RoundUp launcher process started");
             // Never silently exit or relaunch before showing the window.
             // Installation problems must not prevent opening the launcher.
-            using var login = new StartupLogin();
+            using var login = new StartupLogin(LauncherLog.Write);
             if (login.ShowDialog() != DialogResult.OK || login.Session is null) return;
             Application.Run(new LauncherForm(login.Session));
         }

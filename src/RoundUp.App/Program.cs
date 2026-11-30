@@ -46,6 +46,14 @@ internal static class Program
 
         try
         {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            if (!WorkspaceBridge.HasStartupSession)
+            {
+                using var login = new RoundUp.Launcher.StartupLogin(WriteLog);
+                if (login.ShowDialog() != DialogResult.OK || login.Session is null) return;
+                WorkspaceBridge.SetStartupSession(login.Session.Token);
+            }
             WriteLog("RoundUp started: direct GeoZamir connection, no HTTP proxy");
             knownChromeIds = Process.GetProcessesByName("chrome").Select(p => p.Id).ToHashSet();
             StartNativeWindow();
@@ -338,8 +346,6 @@ internal static class Program
         {
             try
             {
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
                 using var window = new RoundUpWindow(
                     Data, Projects, WriteLog, () => Stop.Cancel(), primary: true);
                 window.Shown += (_, _) => WindowReady.TrySetResult(window);

@@ -9,7 +9,7 @@
   const state = {
     user: null, objects: [], users: [], selected: null, visits: [], messages: [],
     assignments: [], opened: false, polling: false, notificationAfter: new Date().toISOString(),
-    notificationAfterId: "", notifyCount: 0, routeIds: [], calendarMonth: "", calendarDay: "", filterText: "", stageFilter: ""
+    notificationAfterId: "", notifyCount: 0, objectTab:"overview", routeIds: [], calendarMonth: "", calendarDay: "", filterText: "", stageFilter: ""
   };
   const pending = new Map();
   let serial = 0;
@@ -71,7 +71,7 @@
 
   const trigger = btn("☁ Спільне середовище", () => {
     tools.hidden = true;
-    openPanel();
+    state.selected=null; openPanel();
   });
   trigger.id = "roundupSharedWorkspaceBtn";
   trigger.className = "";
@@ -85,10 +85,12 @@
   panel.setAttribute("aria-label", "Спільне середовище RoundUp");
   shade.append(panel);
   shade.addEventListener("click", event => { if (event.target === shade) closePanel(); });
-  const closePanel = () => { state.opened = false; shade.remove(); };
+  const closePanel = () => { state.opened = false; state.selected=null; shade.remove(); };
   document.addEventListener("keydown", e => { if (e.key === "Escape" && state.opened) closePanel(); });
 
   function heading(subtitle = "") {
+    const objectView=subtitle==="Картка об’єкта" || subtitle==="Картка об'єкта";
+    shade.classList.toggle("ru-cloud-object-window",objectView);
     panel.classList.toggle("ru-cloud-wide",["Дашборд команди","Календар виїздів"].includes(subtitle));
     const top = el("div", "ru-cloud-top");
     const title = el("div", "");
@@ -220,7 +222,7 @@
       const items=state.objects.filter(o=>(!state.stageFilter||(o.crm_stage||"new")===state.stageFilter)&&safeText(o.title).toLowerCase().includes(state.filterText.toLowerCase()));
       if(!items.length) list.append(el("p","ru-cloud-muted","Немає об'єктів за обраними умовами."));
       for(const obj of items){
-        const card=btn("",()=>{state.selected=obj.id;renderSignedIn();},"ru-cloud-item");
+        const card=btn("",()=>openObject(obj.id),"ru-cloud-item");
         const title=el("span","ru-cloud-item-name",obj.title);
         const meta=el("small","",stageName(obj)+" · "+Number(obj.visit_count||0)+" виїзд(ів)"+(obj.status==="pending"?" · без призначення":""));
         card.append(title,meta);list.append(card);
@@ -243,6 +245,25 @@
     return hex.slice(0, 8) + "-" + hex.slice(8, 12) + "-" + hex.slice(12, 16) +
       "-" + hex.slice(16, 20) + "-" + hex.slice(20);
   }
+  async function localCloudIds(record) {
+    const projectId=String(bridge.state.currentProjectId||"default").slice(0,100);
+    const keys=new Set([record.sourceKey]);
+    const match=String(record.id||"").match(/^obj-([0-9a-f]+)-(\d+)-\d+$/i);
+    if(match&&record.sourceName)keys.add(record.sourceName+":"+match[2]+":"+match[1]);
+    return Promise.all([...keys].map(key=>stableUuid("roundup-object-v1|"+projectId+"|"+key+"|"+record.id)));
+  }
+  async function findLocalRecords(id) {
+    const records=bridge.state.records||[];
+    const matches=await Promise.all(records.map(async record=>(await localCloudIds(record)).includes(id)?record:null));
+    return matches.filter(Boolean);
+  }
+  window.RoundUpCloud={async openForLocal(record){
+    if(!state.user)return false;
+    const ids=await localCloudIds(record);
+    const obj=state.objects.find(o=>ids.includes(o.id));
+    if(!obj)return false;
+    openObject(obj.id);return true;
+  }};
   function localDay(record) {
     const fromProfile = window.RoundUpProfiles?.visitDate?.(record);
     const value = String(fromProfile || record.geo?.at || record.exportedAt ||
@@ -386,7 +407,7 @@
             item.append(el("strong","",p.planned_date+" · "+p.object_title),
               el("p",overdue?"ru-cloud-overdue":"",p.manager_name+" · "+(overdue?"Прострочено":planLabels[p.status]||p.status)+(p.note?"\n"+p.note:"")));
             const row=el("div","ru-cloud-actions");
-            row.append(btn("Картка об'єкта",()=>{state.selected=p.object_id;renderSignedIn();}));
+            row.append(btn("Картка об'єкта",()=>openObject(p.object_id)));
             if(p.status==="planned"){
               row.append(btn("Редагувати",()=>showPlanEditor(p.object_id,p.planned_date,p)));
               for(const [status,label] of [["done","Виконано"],["cancelled","Скасувати"]]){
@@ -414,7 +435,7 @@
     }
     month.input.addEventListener("change",()=>{state.calendarDay="";void draw();});await draw();
   }
-  async function showPlanEditor(objectId,date,plan=null) {
+  async function showPlanEditor(objectId,date,plan=null,returnToObject=false) {
     panel.replaceChildren();heading(plan?"Редагувати виїзд":"Запланувати виїзд");
     const object=el("select"); object.setAttribute("aria-label","Об'єкт");object.append(new Option("Оберіть об'єкт",""));
     for(const o of state.objects)object.append(new Option(o.title,o.id));
@@ -429,9 +450,10 @@
       if(plan)await api("PATCH","/v1/plans/"+plan.id,{...payload,expectedRevision:plan.revision});
       else await api("POST","/v1/objects/"+object.value+"/plans",payload);
       state.calendarMonth=day.input.value.slice(0,7);state.calendarDay=day.input.value;
-      await showCalendar();notice("План виїзду збережено.");
+      if(returnToObject){state.objectTab="plans";openObject(objectId,false);}else await showCalendar();
+      notice("План виїзду збережено.");
     }),"is-primary");
-    panel.append(save,btn("← До календаря",showCalendar));
+    panel.append(save,btn(returnToObject?"← До об’єкта":"← До календаря",returnToObject?()=>openObject(objectId,false):showCalendar));
     let generation=0;
     async function fillManagers(){
       const g=++generation;
@@ -572,45 +594,77 @@
     }),"is-primary");
     panel.append(create,btn("← Назад",showManagers));
   }
+  function openObject(id,resetTab=true) {
+    if(resetTab)state.objectTab="overview";
+    state.selected=id;
+    if(!state.opened){state.opened=true;document.body.append(shade);}
+    renderSignedIn();
+  }
   async function renderObjectDetails() {
     const id = state.selected;
     const obj = state.objects.find(o => o.id === id);
     if (!obj) { state.selected = null; renderSignedIn(); return; }
-    const back = btn("← Усі об'єкти", () => { state.selected = null; renderSignedIn(); });
-    panel.append(back);
-    panel.append(el("h3", "ru-cloud-object-title", safeText(obj.title)));
-    panel.append(el("p", "ru-cloud-muted", "Статус: " +
-      (obj.status === "pending" ? "очікує призначення керівником" : "призначений") +
-      (obj.lat != null ? " · " + Number(obj.lat).toFixed(5) + ", " + Number(obj.lon).toFixed(5) : "")));
     const nav=el("div","ru-cloud-actions");
-    nav.append(btn("Запланувати виїзд",()=>showPlanEditor(id,formDate())),btn("Чат",()=>panel.querySelector(".ru-cloud-chat-anchor")?.scrollIntoView({behavior:"smooth"})));
-    panel.append(nav);
-    const body = el("div", "ru-cloud-detail");
-    panel.append(body);
+    nav.append(btn("← Усі об'єкти",()=>{state.selected=null;renderSignedIn();}),btn("До карти",closePanel));
+    if(obj.lat!=null&&obj.lon!=null){
+      const link=el("a","ru-cloud-btn","Google Maps");
+      link.href="https://www.google.com/maps/search/?api=1&query="+encodeURIComponent(obj.lat+","+obj.lon);
+      link.target="_blank";link.rel="noopener noreferrer";nav.append(link);
+      const route=btn(state.routeIds.includes(id)?"✓ У маршруті":"+ До маршруту",()=>{
+        if(state.routeIds.includes(id))state.routeIds=state.routeIds.filter(x=>x!==id);else state.routeIds.push(id);
+        syncPins();route.textContent=state.routeIds.includes(id)?"✓ У маршруті":"+ До маршруту";
+      });nav.append(route);
+    }
+    panel.append(nav,el("h3","ru-cloud-object-title",safeText(obj.title)));
+    const meta=el("div","ru-cloud-object-meta");
+    meta.append(el("strong","",stageName(obj)),el("span","",Number(obj.visit_count||0)+" виїзд(ів)"),el("span","",obj.last_visit?"Останній: "+obj.last_visit:"Ще не відвідано"),el("span","",obj.status==="pending"?"Без призначення":"Призначено"));
+    panel.append(meta);
+    const localLink=btn("Локальні фото та заміри",()=>{}, "ru-cloud-local-link");
+    localLink.hidden=true;panel.append(localLink);
+    void findLocalRecords(id).then(records=>{
+      if(records.length&&panel.contains(localLink)&&state.selected===id){
+        localLink.hidden=false;
+        localLink.addEventListener("click",()=>{closePanel();bridge.openLocalObject?.(records[0].id);});
+      }
+    }).catch(()=>{});
+    const body=el("div","ru-cloud-detail");
+    panel.append(body);body.append(el("p","ru-cloud-muted","Завантаження картки..."));
     try {
       const responses = await Promise.all([
         api("GET", "/v1/objects/" + id + "/assignments"),
         api("GET", "/v1/objects/" + id + "/visits"),
         api("GET", "/v1/objects/" + id + "/messages")
       ]);
-      if (state.selected !== id) return;
+      if (state.selected !== id || !panel.contains(body)) return;
       state.assignments = responses[0].assignments || [];
       state.visits = responses[1].visits || [];
       state.messages = responses[2].messages || [];
       paintDetails(body, obj);
-    } catch (error) { notice(error.message, true); }
+    } catch (error) { if(panel.contains(body)){body.replaceChildren();body.append(btn("Повторити",()=>openObject(id,false)));notice(error.message,true);} }
   }
   function paintDetails(body, obj) {
     body.replaceChildren();
-    body.append(el("h4","","Статус роботи"));
+    const tabs=el("div","ru-cloud-object-tabs");tabs.setAttribute("role","tablist");body.append(tabs);
+    const sections={};
+    function section(key,label){const node=el("section","ru-cloud-object-section");node.setAttribute("role","tabpanel");const tab=btn(label,()=>selectTab(key));tab.setAttribute("role","tab");tabs.append(tab);body.append(node);sections[key]={node,tab};return node;}
+    function selectTab(key){state.objectTab=key;for(const [k,{node,tab}] of Object.entries(sections)){node.hidden=k!==key;tab.classList.toggle("is-active",k===key);tab.setAttribute("aria-selected",String(k===key));}}
+    const overview=section("overview","Об’єкт"),visits=section("visits","Виїзди ("+Number(obj.visit_count||0)+")"),plans=section("plans","Планування"),chat=section("chat","Чат ("+state.messages.length+")");
+    overview.append(el("h4","","Статус роботи"));
     const stage=el("select");stage.setAttribute("aria-label","Статус об’єкта");
     for(const [value,label] of Object.entries(stages))stage.append(new Option(label,value));
     stage.value=obj.crm_stage||"new";
     const stageSave=btn("Зберегти статус",()=>busy(stageSave,async()=>{
       await api("PATCH","/v1/objects/"+obj.id+"/stage",{stage:stage.value,expectedRevision:Number(obj.crm_revision||0)});
       await loadObjects();renderSignedIn();notice("Статус збережено.");
-    }));body.append(stage,stageSave);
-    body.append(el("h4", "", "Відповідальні"));
+    }));overview.append(stage,stageSave);
+    overview.append(el("h4","","Назва та координати"));
+    const title=field("Назва об’єкта","");title.input.value=obj.title;title.input.maxLength=160;
+    const lat=field("Широта","","number"),lon=field("Довгота","","number");lat.input.step=lon.input.step="any";lat.input.value=obj.lat??"";lon.input.value=obj.lon??"";
+    const saveObject=btn("Зберегти дані",()=>busy(saveObject,async()=>{
+      const payload={title:title.input.value.trim(),expectedRevision:obj.revision,lat:lat.input.value===""?null:Number(lat.input.value),lon:lon.input.value===""?null:Number(lon.input.value)};
+      await api("PATCH","/v1/objects/"+obj.id,payload);await loadObjects();openObject(obj.id,false);notice("Дані об’єкта збережено.");
+    }));overview.append(title.wrapper,lat.wrapper,lon.wrapper,saveObject);
+    overview.append(el("h4", "", "Відповідальні"));
     if (state.user?.role === "admin") {
       const assigned = new Set(state.assignments.map(a => a.id));
       const checkboxes = [];
@@ -619,23 +673,23 @@
         const check = el("input");
         check.type = "checkbox"; check.checked = assigned.has(manager.id);
         label.append(check, el("span", "", manager.display_name));
-        checkboxes.push({ id: manager.id, check }); body.append(label);
+        checkboxes.push({ id: manager.id, check }); overview.append(label);
       }
-      if (!checkboxes.length) body.append(el("p", "ru-cloud-muted", "Створіть профіль менеджера, щоб призначити доступ."));
+      if (!checkboxes.length) overview.append(el("p", "ru-cloud-muted", "Створіть профіль менеджера, щоб призначити доступ."));
       const save = btn("Зберегти призначення", () => busy(save, async () => {
         await api("PUT", "/v1/objects/" + obj.id + "/assignments", {
           userIds: checkboxes.filter(x => x.check.checked).map(x => x.id)
         });
         await loadObjects(); renderSignedIn(); notice("Доступ менеджерів оновлено.");
       }), "is-primary");
-      body.append(save);
+      overview.append(save);
     } else {
-      body.append(el("p", "ru-cloud-muted",
+      overview.append(el("p", "ru-cloud-muted",
         state.assignments.map(x => x.display_name).join(", ") || "Призначення очікується"));
     }
-    body.append(el("h4", "", "Історія виїздів"));
+    visits.append(el("h4", "", "Історія виїздів"));
     for (const visit of state.visits.slice(0, 30)) {
-      body.append(el("div", "ru-cloud-visit", visit.visit_date + " · " + visit.manager_name + (visit.note ? "\n" + visit.note : "")));
+      visits.append(el("div", "ru-cloud-visit", visit.visit_date + " · " + visit.manager_name + (visit.note ? "\n" + visit.note : "")));
     }
     const day = field("Дата виїзду", "", "date");
     day.input.value = formDate();
@@ -645,21 +699,47 @@
       await api("POST", "/v1/objects/" + obj.id + "/visits", { visitDate: day.input.value, note: note.value });
       await loadObjects(); renderSignedIn(); notice("Виїзд додано.");
     }));
-    body.append(day.wrapper, note, add);
-    body.append(el("h4", "ru-cloud-chat-anchor", "Чат по об'єкту"));
-    body.append(btn("↻ Оновити повідомлення",()=>{renderSignedIn();}));
+    visits.append(day.wrapper, note, add);
+    plans.append(el("h4","","Наступні виїзди"),btn("+ Запланувати виїзд",()=>showPlanEditor(obj.id,formDate(),null,true),"is-primary"));
+    const month=field("Місяць","","month");month.input.value=formDate().slice(0,7);plans.append(month.wrapper);
+    const planList=el("div");plans.append(planList);
+    async function drawObjectPlans(){
+      const value=month.input.value;if(!value)return;
+      planList.replaceChildren(el("p","ru-cloud-muted","Завантаження..."));
+      try{
+        const items=(await readPlans(value)).filter(p=>p.object_id===obj.id);
+        if(!panel.contains(planList)||month.input.value!==value)return;
+        planList.replaceChildren();
+        if(!items.length)planList.append(el("p","ru-cloud-muted","Запланованих виїздів на цей місяць немає."));
+        for(const p of items){
+          const card=el("div","ru-cloud-visit");
+          card.append(el("strong","",p.planned_date+" · "+p.manager_name),el("p","",(planLabels[p.status]||p.status)+(p.note?"\n"+p.note:"")));
+          if(p.status==="planned"){
+            card.append(btn("Редагувати",()=>showPlanEditor(obj.id,p.planned_date,p,true)));
+            for(const [status,label] of [["done","Виконано"],["cancelled","Скасувати"]]){
+              const action=btn(label,()=>busy(action,async()=>{if(status==="cancelled"&&!confirm("Скасувати виїзд?"))return;await api("PATCH","/v1/plans/"+p.id,{status,expectedRevision:p.revision});await drawObjectPlans();}));card.append(action);
+            }
+          }
+          planList.append(card);
+        }
+      }catch(error){if(panel.contains(planList))planList.replaceChildren(el("p","ru-cloud-muted",error.message));}
+    }
+    month.input.addEventListener("change",drawObjectPlans);void drawObjectPlans();
+    chat.append(el("h4", "ru-cloud-chat-anchor", "Чат по об'єкту"));
+    const refresh=btn("↻ Оновити повідомлення",()=>busy(refresh,()=>refreshChat(obj.id,messages)));chat.append(refresh);
     const messages = el("div", "ru-cloud-messages");
     messages.dataset.objectId=obj.id;
     renderMessages(messages,state.messages);
-    body.append(messages); messages.scrollTop=messages.scrollHeight;
+    chat.append(messages); messages.scrollTop=messages.scrollHeight;
     const reply = el("textarea");
     reply.rows = 3; reply.placeholder = "Написати відповідальному менеджеру...";
-    body.append(reply);
+    chat.append(reply);
     const send = btn("Надіслати повідомлення", () => busy(send, async () => {
       await api("POST", "/v1/objects/" + obj.id + "/messages", { body: reply.value });
       reply.value = ""; await refreshChat(obj.id,messages); notice("Повідомлення надіслано.");
     }), "is-primary");
-    body.append(send);
+    chat.append(send);
+    selectTab(sections[state.objectTab]?state.objectTab:"overview");
   }
   function renderMessages(messages,items) {
     messages.replaceChildren();
@@ -709,7 +789,7 @@
       const pin = btn(selected>=0?String(selected+1):"☁", event => {
         event.stopPropagation();
         if(event.shiftKey){if(selected>=0)state.routeIds=state.routeIds.filter(id=>id!==obj.id);else state.routeIds.push(obj.id);syncPins();return;}
-        state.selected = obj.id; openPanel();
+        openObject(obj.id);
       }, "ru-cloud-pin"+(selected>=0?" is-routed":""));
       pin.addEventListener("pointerdown",e=>e.stopPropagation());
       if(Number(obj.visit_count)>1)pin.append(el("span","ru-cloud-visit-badge",String(obj.visit_count)));
