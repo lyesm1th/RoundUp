@@ -279,3 +279,13 @@ test("import repeat and manager ownership are durable in real SQLite",async()=>{
  assert.equal(list.body.objects[0].assigned_ids,managerId);
  sql.close();
 });
+
+test("field CORS accepts only the intended field origin and approved routes",async()=>{
+ const origin="https://roundup-field-lyesm1th.pages.dev";
+ const pre=await worker.fetch(new Request(api+"/v1/import-visit",{method:"OPTIONS",headers:{origin}}),{DB:mockDb()});
+ assert.equal(pre.status,204);assert.equal(pre.headers.get("access-control-allow-origin"),origin);
+ const denied=await worker.fetch(new Request(api+"/v1/users",{method:"OPTIONS",headers:{origin}}),{DB:mockDb()});
+ assert.equal(denied.status,403);
+ const external=await worker.fetch(new Request(api+"/v1/me",{headers:{origin:"https://other.example",...bearer}}),{DB:mockDb()});
+ assert.equal(external.status,403);assert.equal(external.headers.get("access-control-allow-origin"),null);
+});

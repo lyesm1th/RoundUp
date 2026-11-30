@@ -728,7 +728,13 @@
     }
     visits.append(el("h4", "", "Історія виїздів"));
     for (const visit of state.visits.slice(0, 30)) {
-      visits.append(el("div", "ru-cloud-visit", visit.visit_date + " · " + visit.manager_name + (visit.note ? "\n" + visit.note : "")));
+      const card=el("div","ru-cloud-visit",visit.visit_date+" · "+visit.manager_name+(visit.note?"\n"+visit.note:""));
+      const photos=el("div","ru-cloud-photo-list");
+      const show=btn("Фото виїзду",()=>busy(show,async()=>{
+        const r=await api("GET","/v1/visits/"+visit.id+"/photos");photos.replaceChildren();
+        if(!r.photos?.length){photos.append(el("p","ru-cloud-muted","Спільних фото немає."));return;}
+        for(const photo of r.photos){const load=btn("Відкрити фото",()=>busy(load,async()=>{const result=await api("GET","/v1/visits/"+visit.id+"/photos/"+photo.id);if(!["image/jpeg","image/png","image/webp"].includes(result.mime))throw Error("Непідтримуване фото");const img=el("img","ru-cloud-visit-photo");img.alt="Фото виїзду";img.style.maxWidth="100%";img.style.maxHeight="420px";img.src="data:"+result.mime+";base64,"+result.base64;load.replaceWith(img);}));photos.append(load);}
+      }));card.append(show,photos);visits.append(card);
     }
     const day = field("Дата виїзду", "", "date");
     day.input.value = formDate();

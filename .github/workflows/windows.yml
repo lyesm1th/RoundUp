@@ -279,5 +279,32 @@ jobs:
           with (root/m['archive']).open('rb') as f:
               assert hashlib.file_digest(f,'sha256').hexdigest()==m['sha256'].lower()
           PY
-          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Відповідальний менеджер" --notes "Адміністратор призначає одного основного відповідального за об’єкт. Призначення автоматично надає доступ, не відкликаючи права інших менеджерів. Відповідальний відображається в картці, списку об’єктів і підставляється при плануванні виїзду. Існуючі дані збережено."
+          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Спільна карта та синхронізація" --notes "Звичайні GPS-мітки, групування, фільтр менеджерів, локальна та спільна карта, автоматичний імпорт нових архівів менеджера із захищеної черги, історія повторних виїздів. Польовий журнал інтегрований через API; фото потребують доступного приватного R2."
           gh release edit "$tag" --draft=false --latest
+
+  field-pages:
+    needs: deploy-and-publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate field JavaScript
+        run: |
+          node --check field/app.js
+          node --check field/sync.js
+          node --check field/sw.js
+      - name: Deploy separate field journal to Cloudflare Pages
+        working-directory: cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund --no-package-lock
+          if ! npx wrangler pages project list | grep -F 'roundup-field-lyesm1th' >/dev/null; then
+            npx wrangler pages project create roundup-field-lyesm1th --production-branch main
+          fi
+          npx wrangler pages deploy ../field --project-name roundup-field-lyesm1th --branch main

@@ -543,6 +543,56 @@ async function importVisit(db,request,user) {
   return respond({objectId,visitId:id,created},201);
 }
 
+
+const FIELD_ORIGIN="https://roundup-field-lyesm1th.pages.dev";
+const MAX_PHOTO=8*1024*1024;
+function photoMime(bytes){
+ if(bytes.length>=3&&bytes[0]===255&&bytes[1]===216&&bytes[2]===255)return "image/jpeg";
+ if(bytes.length>=8&&bytes[0]===137&&bytes[1]===80&&bytes[2]===78&&bytes[3]===71&&bytes[4]===13&&bytes[5]===10&&bytes[6]===26&&bytes[7]===10)return "image/png";
+ if(bytes.length>=12&&String.fromCharCode(...bytes.slice(0,4))==="RIFF"&&String.fromCharCode(...bytes.slice(8,12))==="WEBP")return "image/webp";
+ return null;
+}
+function photoBase64(bytes){
+ let text="";
+ for(let i=0;i<bytes.length;i+=8192)text+=String.fromCharCode(...bytes.subarray(i,i+8192));
+ return btoa(text);
+}
+async function visitPhotos(db,env,request,user,visitId,photoId,method){
+ const visit=await db.prepare("SELECT id,object_id,manager_id FROM visits WHERE id=?").bind(visitId).first();
+ if(!visit)bad(404,"Виїзд не знайдено");
+ await visibleObject(db,user,visit.object_id);
+ if(!env.PHOTOS)bad(503,"Хмарне сховище фотографій ще не підключено");
+ const prefix="visits/"+visit.object_id+"/"+visit.id+"/";
+ if(method==="GET"&&!photoId){
+   const result=await env.PHOTOS.list({prefix,limit:100});
+   return respond({photos:result.objects.map(o=>({id:o.key.slice(prefix.length),size:o.size}))});
+ }
+ const key=prefix+requiredId(photoId);
+ if(method==="PUT"){
+   if(user.role!=="admin"&&visit.manager_id!==user.id)bad(403,"Додавати фото може автор виїзду або керівник");
+   await editingObject(db,user,visit.object_id);
+   if(Number(request.headers.get("content-length")||0)>MAX_PHOTO)bad(413,"Фото більше 8 МБ");
+   if(await env.PHOTOS.head(key))return respond({photoId,alreadyExists:true});
+   const list=await env.PHOTOS.list({prefix,limit:101});
+   if(list.objects.length>=12)bad(400,"До 12 фотографій на один виїзд");
+   const reader=request.body?.getReader();if(!reader)bad(400,"Фото відсутнє");
+   const chunks=[];let length=0;
+   try{for(;;){const {value,done}=await reader.read();if(done)break;length+=value.byteLength;if(length>MAX_PHOTO){await reader.cancel();bad(413,"Фото більше 8 МБ");}chunks.push(value);}}finally{reader.releaseLock();}
+   const bytes=new Uint8Array(length);let offset=0;for(const c of chunks){bytes.set(c,offset);offset+=c.byteLength;}
+   const mime=photoMime(bytes);if(!mime)bad(415,"Підтримуються JPEG, PNG, WebP");
+   await env.PHOTOS.put(key,bytes,{httpMetadata:{contentType:mime},customMetadata:{owner:user.id}});
+   return respond({photoId},201);
+ }
+ if(method==="GET"){
+   const photo=await env.PHOTOS.get(key);if(!photo)bad(404,"Фото не знайдено");
+   if(photo.size>MAX_PHOTO)bad(413,"Фото завелике");
+   const bytes=new Uint8Array(await photo.arrayBuffer()),mime=photoMime(bytes);
+   if(!mime)bad(415,"Непідтримуваний формат фото");
+   return respond({id:photoId,mime,base64:photoBase64(bytes)});
+ }
+ bad(405,"Недозволений метод");
+}
+
 async function route(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.split("/").filter(Boolean);
@@ -551,7 +601,7 @@ async function route(request, env) {
   if (!env.DB) bad(503, "D1 DB не налаштована");
   // Native .NET clients send no Origin. Browser requests are denied unless explicitly configured.
   const origin = request.headers.get("origin");
-  if (origin && origin !== env.ROUNDUP_UI_ORIGIN) bad(403, "Недозволене джерело запиту");
+  if (origin && origin !== env.ROUNDUP_UI_ORIGIN && origin !== FIELD_ORIGIN) bad(403, "Недозволене джерело запиту");
   if (method === "POST" && url.pathname === "/v1/setup") return bootstrap(request, env);
   if (method === "POST" && url.pathname === "/v1/login") return passwordLogin(request,env.DB);
   const db = env.DB, user = await auth(request, db);
@@ -562,6 +612,7 @@ async function route(request, env) {
     return respond({ok:true});
   }
   if (method === "POST" && url.pathname === "/v1/import-visit") return importVisit(db,request,user);
+  if(path[0]==="v1"&&path[1]==="visits"&&path[3]==="photos"&&(path.length===4||path.length===5))return visitPhotos(db,env,request,user,requiredId(path[2]),path[4]||null,method);
   if (method === "GET" && url.pathname === "/v1/me") return respond({ user });
   if (method === "PATCH" && url.pathname === "/v1/me") return editProfile(db,request,user,user.id);
   if (path.join("/") === "v1/users") {
@@ -614,7 +665,18 @@ async function route(request, env) {
 }
 export default {
   async fetch(request, env) {
-    try { return await route(request, env); }
-    catch (error) { if (!(error instanceof ApiError)) console.error("RoundUp workspace API error", error); return fail(error); }
+    const field=request.headers.get("origin")===FIELD_ORIGIN;
+    const url=new URL(request.url);
+    const fieldPath=/^\/v1\/(login|me|logout|import-visit)$/.test(url.pathname)||/^\/v1\/visits\/[0-9a-f-]+\/photos(?:\/[0-9a-f-]+)?$/i.test(url.pathname);
+    const cors={"access-control-allow-origin":FIELD_ORIGIN,"access-control-allow-methods":"GET, POST, PUT, OPTIONS","access-control-allow-headers":"Authorization, Content-Type","access-control-max-age":"600","vary":"Origin"};
+    if(field&&request.method==="OPTIONS")return new Response(null,{status:fieldPath?204:403,headers:cors});
+    let response;
+    try {
+      if(field&&!fieldPath)bad(403,"Цей запит недоступний з польового журналу");
+      response=await route(request,env);
+    } catch(error){if(!(error instanceof ApiError))console.error("RoundUp workspace API error",error);response=fail(error);}
+    if(!field)return response;
+    const headers=new Headers(response.headers);for(const [k,v] of Object.entries(cors))headers.set(k,v);
+    return new Response(response.body,{status:response.status,headers});
   }
 };
