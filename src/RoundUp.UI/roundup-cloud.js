@@ -664,6 +664,77 @@
       paintDetails(body, obj);
     } catch (error) { if(panel.contains(body)){body.replaceChildren();body.append(btn("Повторити",()=>openObject(id,false)));notice(error.message,true);} }
   }
+
+  function visitPhotoCard(visit, body, cache, immediate=false) {
+    const card=el("article","ru-cloud-visit ru-cloud-photo-card");
+    card.append(el("strong","ru-cloud-visit-heading",visit.visit_date+" · "+visit.manager_name));
+    const photos=el("div","ru-cloud-photo-list ru-cloud-gallery");
+    const status=el("p","ru-cloud-muted","Завантаження фотографій…");
+    card.append(status,photos);
+    const lines=safeText(visit.note).split(/\r?\n/);
+    const route=/^Польовий об[’'ʼ]їзд:\s*/i.test(lines[0]||"")?lines.shift():null;
+    if(route)card.append(el("p","ru-cloud-visit-route",route));
+    const comment=lines.join("\n").trim();
+    if(comment){
+      const caption=el("div","ru-cloud-photo-caption");
+      caption.append(el("span","ru-cloud-photo-label","Примітка до фото / виїзду"),el("p","",comment));card.append(caption);
+    }
+    const current=()=>panel.contains(body)&&panel.contains(card);
+    const photoPath="/v1/visits/"+visit.id+"/photos";
+    function cached(path){
+      if(!cache.has(path)){
+        const pending=api("GET",path).catch(error=>{cache.delete(path);throw error;});
+        cache.set(path,pending);
+      }
+      return cache.get(path);
+    }
+    let loading=false,loaded=false;
+    async function draw(force=false){
+      if(loading||(!force&&loaded)||!current())return;
+      loading=true;status.hidden=false;status.textContent="Завантаження фотографій…";photos.replaceChildren();
+      try{
+        if(force)for(const key of cache.keys())if(key===photoPath||key.startsWith(photoPath+"/"))cache.delete(key);
+        const result=await cached(photoPath);
+        if(!current())return;
+        const list=result.photos||[];
+        if(!list.length){status.textContent="Спільних фото поки немає.";loaded=true;return;}
+        let failed=0;
+        const tiles=list.map((photo,i)=>{
+          const tile=el("button","ru-cloud-gallery-tile");tile.type="button";tile.disabled=true;
+          tile.setAttribute("aria-label","Збільшити фото "+(i+1));tile.append(el("span","ru-cloud-muted","Фото "+(i+1)+"…"));
+          photos.append(tile);return {tile,photo,i};
+        });
+        for(const {tile,photo,i} of tiles){
+          if(!current())return;
+          try{
+            const data=await cached(photoPath+"/"+photo.id);
+            if(!current())return;
+            if(!["image/jpeg","image/png","image/webp"].includes(data.mime)||typeof data.base64!=="string")throw Error("Непідтримуване фото");
+            const img=el("img","ru-cloud-visit-photo");img.alt="Фото "+(i+1)+" · "+visit.visit_date;img.decoding="async";
+            img.src="data:"+data.mime+";base64,"+data.base64;
+            tile.replaceChildren(img);tile.disabled=false;
+            tile.addEventListener("click",()=>{const enlarged=tile.classList.toggle("is-enlarged");tile.setAttribute("aria-label",(enlarged?"Зменшити":"Збільшити")+" фото "+(i+1));});
+          }catch(error){failed++;tile.replaceChildren(el("span","ru-cloud-muted","Фото не завантажено"));}
+        }
+        if(!current())return;
+        loaded=true;status.hidden=failed===0;
+        if(failed)status.textContent="Не вдалося завантажити "+failed+" фото. Спробуйте оновити.";
+      }catch(error){
+        if(current())status.textContent=error.message||"Не вдалося завантажити фотографії.";
+      }finally{loading=false;}
+    }
+    const refresh=btn("↻ Оновити фото",()=>busy(refresh,()=>draw(true)));card.append(refresh);
+    if(immediate)queueMicrotask(()=>void draw());
+    else if(typeof IntersectionObserver==="function"){
+      const observer=new IntersectionObserver(entries=>{
+        if(!panel.contains(card)){observer.disconnect();return;}
+        if(entries.some(e=>e.isIntersecting)){observer.disconnect();void draw();}
+      },{root:panel,rootMargin:"120px"});
+      queueMicrotask(()=>{if(current())observer.observe(card);else observer.disconnect();});
+    }else queueMicrotask(()=>void draw());
+    return card;
+  }
+
   function paintDetails(body, obj) {
     body.replaceChildren();
     const tabs=el("div","ru-cloud-object-tabs");tabs.setAttribute("role","tablist");body.append(tabs);
@@ -672,6 +743,11 @@
     let plansLoaded=false;
     function selectTab(key){state.objectTab=key;for(const [k,{node,tab}] of Object.entries(sections)){node.hidden=k!==key;tab.classList.toggle("is-active",k===key);tab.setAttribute("aria-selected",String(k===key));}if(key==="plans"&&!plansLoaded){plansLoaded=true;void drawObjectPlans();}}
     const overview=section("overview","Об’єкт"),visits=section("visits","Виїзди ("+Number(obj.visit_count||0)+")"),plans=section("plans","Планування"),chat=section("chat","Чат ("+state.messages.length+")");
+    const photoCache=new Map();
+    if(state.visits.length){
+      overview.append(el("h4","","Фото та примітка останнього виїзду"),visitPhotoCard(state.visits[0],body,photoCache,true));
+      if(state.visits.length>1)overview.append(btn("Усі фото та виїзди",()=>selectTab("visits")));
+    }
     overview.append(el("h4","","Статус роботи"));
     const stage=el("select");stage.setAttribute("aria-label","Статус об’єкта");
     for(const [value,label] of Object.entries(stages))stage.append(new Option(label,value));
@@ -728,15 +804,8 @@
         state.assignments.map(x => x.display_name).join(", ") || "Призначення очікується"));
     }
     visits.append(el("h4", "", "Історія виїздів"));
-    for (const visit of state.visits.slice(0, 30)) {
-      const card=el("div","ru-cloud-visit",visit.visit_date+" · "+visit.manager_name+(visit.note?"\n"+visit.note:""));
-      const photos=el("div","ru-cloud-photo-list");
-      const show=btn("Фото виїзду",()=>busy(show,async()=>{
-        const r=await api("GET","/v1/visits/"+visit.id+"/photos");photos.replaceChildren();
-        if(!r.photos?.length){photos.append(el("p","ru-cloud-muted","Спільних фото немає."));return;}
-        for(const photo of r.photos){const load=btn("Відкрити фото",()=>busy(load,async()=>{const result=await api("GET","/v1/visits/"+visit.id+"/photos/"+photo.id);if(!["image/jpeg","image/png","image/webp"].includes(result.mime))throw Error("Непідтримуване фото");const img=el("img","ru-cloud-visit-photo");img.alt="Фото виїзду";img.style.maxWidth="100%";img.style.maxHeight="420px";img.src="data:"+result.mime+";base64,"+result.base64;load.replaceWith(img);}));photos.append(load);}
-      }));card.append(show,photos);visits.append(card);
-    }
+    if(!state.visits.length)visits.append(el("p","ru-cloud-muted","Ще немає виїздів."));
+    for (const visit of state.visits.slice(0,30)) visits.append(visitPhotoCard(visit,body,photoCache));
     const day = field("Дата виїзду", "", "date");
     day.input.value = formDate();
     const note = el("textarea");

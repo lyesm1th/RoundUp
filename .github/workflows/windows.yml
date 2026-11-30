@@ -11,6 +11,7 @@ permissions:
   contents: write
 jobs:
   windows:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[ui-only]')
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -282,29 +283,63 @@ jobs:
           gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Спільна карта та синхронізація" --notes "Звичайні GPS-мітки, групування, фільтр менеджерів, локальна та спільна карта, автоматичний імпорт нових архівів менеджера із захищеної черги, історія повторних виїздів. Польовий журнал інтегрований через API; фото потребують доступного приватного R2."
           gh release edit "$tag" --draft=false --latest
 
-  field-pages:
-    needs: deploy-and-publish
+  ui-only:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[ui-only]')
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Validate field JavaScript
-        run: |
-          node --check field/app.js
-          node --check field/sync.js
-          node --check field/sw.js
-      - name: Deploy separate field journal to Cloudflare Pages
-        working-directory: cloudflare
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      - name: Validate UI-only changes and reuse verified native package
         run: |
           set -euo pipefail
-          npm install --no-audit --no-fund --no-package-lock
-          if ! npx wrangler pages project list | grep -F 'roundup-field-lyesm1th' >/dev/null; then
-            npx wrangler pages project create roundup-field-lyesm1th --production-branch main
-          fi
-          npx wrangler pages deploy ../field --project-name roundup-field-lyesm1th --branch main
+          node --check src/RoundUp.UI/roundup-cloud.js
+          version=$(tr -d '\r\n' < release-version.txt)
+          previous=$(gh release view --json tagName --jq .tagName)
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if gh release view "$version" >/dev/null 2>&1; then echo "Release already exists"; exit 1; fi
+          git fetch --depth=1 origin "refs/tags/$previous"
+          git diff --quiet FETCH_HEAD "$GITHUB_SHA" -- src installer legacy assets scripts ':!src/RoundUp.UI/roundup-cloud.js' ':!src/RoundUp.UI/roundup-cloud.css'
+          mkdir previous release
+          gh release download "$previous" -D previous -p RoundUp-App-win-x64.zip -p roundup-update.json -p RoundUpLauncher.exe -p RoundUpSetup-win-x64.exe
+          python3 - <<'PY'
+          import hashlib,json,pathlib,shutil,zipfile
+          src=pathlib.Path('previous')
+          out=pathlib.Path('release')
+          m=json.loads((src/'roundup-update.json').read_text(encoding='utf-8-sig'))
+          old=src/m['archive']
+          assert m['archive']=='RoundUp-App-win-x64.zip' and m['executable']=='RoundUp.exe'
+          with old.open('rb') as f:
+              assert hashlib.file_digest(f,'sha256').hexdigest()==m['sha256'].lower()
+          replacements={f'ui/{name}':pathlib.Path('src/RoundUp.UI')/name for name in ['roundup-cloud.js','roundup-cloud.css']}
+          seen=set()
+          with zipfile.ZipFile(old) as zin,zipfile.ZipFile(out/old.name,'w',compression=zipfile.ZIP_DEFLATED) as zout:
+              for entry in zin.infolist():
+                  key=entry.filename.replace(chr(92),'/')
+                  if key in replacements:
+                      assert key not in seen
+                      zout.writestr(entry,replacements[key].read_bytes());seen.add(key)
+                  else:
+                      with zin.open(entry) as source,zout.open(entry,'w') as target:
+                          shutil.copyfileobj(source,target)
+          assert seen==set(replacements),seen
+          with zipfile.ZipFile(out/old.name) as z:
+              assert z.testzip() is None
+          with (out/old.name).open('rb') as f:
+              m['sha256']=hashlib.file_digest(f,'sha256').hexdigest()
+          m['version']=pathlib.Path('release-version.txt').read_text().strip()
+          (out/'roundup-update.json').write_text(json.dumps(m,indent=2)+'\n',encoding='utf-8')
+          for name in ['RoundUpLauncher.exe','RoundUpSetup-win-x64.exe']:
+              shutil.copy2(src/name,out/name)
+          PY
+      - name: Publish UI-only update via stable launcher
+        run: |
+          set -euo pipefail
+          tag=$(tr -d '\r\n' < release-version.txt)
+          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp 6.4.4 — Фото та примітки виїздів" --notes "Фото останнього виїзду автоматично відкриваються в картці об’єкта. Примітка відображається під відповідною групою фотографій. Історія виїздів завантажує фото автоматично; клік збільшує знімок. Нативний лаунчер та інсталятор повторно використані з 6.4.3; сервер і наявні дані не змінено."
+          gh release edit "$tag" --draft=false --latest
