@@ -315,3 +315,23 @@ test("R2 budget reserves once, rejects overflow and preserves old photos",async(
  assert.equal(db.prepare("SELECT used_bytes FROM photo_budget").get().used_bytes,8000000000);
  db.close();
 });
+
+test("notification reminders are scoped to the manager and visible objects",async()=>{
+  const db=mockDb();
+  const r=await jsonResponse(makeRequest("/v1/notifications?reminders=1&day=2026-11-30","GET",undefined,bearer),db);
+  assert.equal(r.status,200);
+  assert.deepEqual(r.body.reminders,[]);
+  const q=db.calls.find(x=>x.sql?.includes("FROM planned_visits p"));
+  assert.ok(q.sql.includes("p.manager_id=?"));
+  assert.ok(q.sql.includes("object_access"));
+  assert.deepEqual(q.args,["2026-12-01","manager",managerId,"manager",managerId,managerId]);
+});
+test("field notification and object chat CORS remain authenticated",async()=>{
+  const origin="https://roundup-field.moriarty-soa.workers.dev";
+  for(const path of ["/v1/notifications","/v1/objects/"+validId+"/messages"]){
+    const pre=await worker.fetch(new Request(api+path,{method:"OPTIONS",headers:{origin}}),{DB:mockDb()});
+    assert.equal(pre.status,204);
+    const denied=await worker.fetch(new Request(api+path,{headers:{origin}}),{DB:mockDb()});
+    assert.equal(denied.status,401);
+  }
+});

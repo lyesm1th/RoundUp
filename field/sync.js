@@ -152,9 +152,10 @@ async function queueReport(meta,objects){
 }
 
 let mobileActor=null,mobileSeen=new Set(),mobileMessages=new Map(),mobilePlans=[],mobileCursor="",mobileCursorId="",mobileLast=0,mobileFull=0,mobilePlanAt=0,mobileBusy=false,mobileDialog=null,mobileContent=null;
+let mobileLastKeys=new Set();
 const mobileDay=()=>new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,10);
-function mobileItems(){return [...mobilePlans.map(p=>({...p,kind:"plan",key:"plan:"+p.id+":"+p.planned_date+":"+p.revision})),...Array.from(mobileMessages.values()).sort((a,b)=>b.created_at.localeCompare(a.created_at)).map(m=>({...m,kind:"message",key:"msg:"+m.id}))];}
-function resetMobileInbox(){mobileActor=null;mobileSeen=new Set();mobileMessages.clear();mobilePlans=[];mobileCursor=mobileCursorId="";mobileLast=mobileFull=mobilePlanAt=0;if(mobileDialog?.open)mobileDialog.close();const banner=document.getElementById("fieldInboxBanner");if(banner)banner.hidden=true;paintMobileBell();}
+function mobileItems(){return [...mobilePlans.map(p=>({...p,kind:"plan",key:"plan:"+p.id+":"+p.planned_date+":"+p.revision+":"+(p.planned_date<mobileDay()?"overdue":p.planned_date===mobileDay()?"today":"tomorrow")})),...Array.from(mobileMessages.values()).sort((a,b)=>b.created_at.localeCompare(a.created_at)).map(m=>({...m,kind:"message",key:"msg:"+m.id}))];}
+function resetMobileInbox(){mobileActor=null;mobileLastKeys.clear();mobileSeen=new Set();mobileMessages.clear();mobilePlans=[];mobileCursor=mobileCursorId="";mobileLast=mobileFull=mobilePlanAt=0;if(mobileDialog?.open)mobileDialog.close();const banner=document.getElementById("fieldInboxBanner");if(banner)banner.hidden=true;paintMobileBell();}
 function paintMobileBell(){const bell=document.getElementById("fieldInboxBtn");if(!bell)return;bell.hidden=!user;const n=mobileItems().filter(x=>!mobileSeen.has(x.key)).length;bell.textContent="🔔"+(n?" "+n:"");bell.setAttribute("aria-label","Сповіщення"+(n?", непрочитаних: "+n:""));}
 function mobileRead(keys){for(const key of keys)mobileSeen.add(key);try{localStorage.setItem("roundup-inbox-"+mobileActor,JSON.stringify(Array.from(mobileSeen).slice(-2000)));}catch{}paintMobileBell();}
 function mobileButton(label,fn){const b=el("button",label,"btn btn-soft");b.type="button";b.onclick=fn;return b;}
@@ -181,9 +182,9 @@ async function pollMobileInbox(force=false){
  if(mobileBusy||!navigator.onLine||(!force&&Date.now()-mobileLast<(document.hidden?60000:20000)))return;
  const actor=user.id,session=token;mobileBusy=true;mobileLast=Date.now();
  try{
-  if(mobileActor!==actor){mobileActor=actor;mobileSeen=new Set();mobileMessages.clear();mobilePlans=[];mobileCursor=mobileCursorId="";mobileFull=mobilePlanAt=0;try{mobileSeen=new Set(JSON.parse(localStorage.getItem("roundup-inbox-"+actor)||"[]"));}catch{}}
+  if(mobileActor!==actor){mobileActor=actor;mobileLastKeys.clear();mobileSeen=new Set();mobileMessages.clear();mobilePlans=[];mobileCursor=mobileCursorId="";mobileFull=mobilePlanAt=0;try{mobileSeen=new Set(JSON.parse(localStorage.getItem("roundup-inbox-"+actor)||"[]"));}catch{}}
   const full=!mobileFull||Date.now()-mobileFull>300000,plans=force||Date.now()-mobilePlanAt>180000;
-  const old=new Set(mobileItems().map(x=>x.key));let after=full?new Date(Date.now()-7*86400000).toISOString():mobileCursor,afterId=full?"":mobileCursorId;
+  const old=new Set(mobileLastKeys);let after=full?new Date(Date.now()-7*86400000).toISOString():mobileCursor,afterId=full?"":mobileCursorId;
   const collected=[];
   for(let i=0;i<5;i++){
    let path="/v1/notifications?after="+encodeURIComponent(after)+(afterId?"&afterId="+encodeURIComponent(afterId):"");
@@ -196,7 +197,7 @@ async function pollMobileInbox(force=false){
   for(const msg of collected)mobileMessages.set(msg.id,msg);
   for(const [id,msg] of mobileMessages)if(Date.parse(msg.created_at)<Date.now()-7*86400000)mobileMessages.delete(id);
   mobileCursor=after;mobileCursorId=afterId;paintMobileBell();renderMobileInbox();
-  const count=mobileItems().filter(x=>!old.has(x.key)&&!mobileSeen.has(x.key)).length;
+  const count=mobileItems().filter(x=>!old.has(x.key)&&!mobileSeen.has(x.key)).length;mobileLastKeys=new Set(mobileItems().map(x=>x.key));
   if(count){const banner=document.getElementById("fieldInboxBanner");banner.textContent="🔔 Нові сповіщення: "+count;banner.hidden=false;}
  }catch(e){if(e.status===401){user=null;token=null;resetMobileInbox();render();}else if(e.status===403){resetMobileInbox();}}finally{mobileBusy=false;}
 }

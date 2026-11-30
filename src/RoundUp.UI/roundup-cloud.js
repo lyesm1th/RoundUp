@@ -81,11 +81,11 @@
   const bell=btn("🔔",()=>void showInbox());bell.className="ru-inbox-bell";bell.id="roundupInboxBtn";bell.hidden=true;bell.setAttribute("aria-label","Сповіщення");
   trigger.insertAdjacentElement("afterend",bell);
   let inboxActor=null,inboxSeen=new Set(),inboxItems=new Map(),inboxReminders=[],inboxReady=false,inboxAt=0,inboxFullAt=0,inboxPlanAt=0,inboxView=null;
-  let inboxCursor="",inboxCursorId="",inboxBusy=false;
+  let inboxCursor="",inboxCursorId="",inboxBusy=false,inboxLastKeys=new Set();
   const inboxDay=()=>formDate();
-  function inboxKey(p){return "plan:"+p.id+":"+p.planned_date+":"+p.revision;}
+  function inboxKey(p){return "plan:"+p.id+":"+p.planned_date+":"+p.revision+":"+(p.planned_date<inboxDay()?"overdue":p.planned_date===inboxDay()?"today":"tomorrow");}
   function inboxAll(){return [...inboxReminders.map(p=>({...p,key:inboxKey(p),kind:"plan"})),...Array.from(inboxItems.values()).sort((a,b)=>b.created_at.localeCompare(a.created_at)).map(m=>({...m,key:"msg:"+m.id,kind:"message"}))];}
-  function resetInbox(){inboxActor=null;inboxSeen=new Set();inboxItems.clear();inboxReminders=[];inboxReady=false;inboxAt=inboxFullAt=inboxPlanAt=0;inboxCursor=inboxCursorId="";inboxView=null;bell.hidden=true;}
+  function resetInbox(){inboxActor=null;inboxSeen=new Set();inboxItems.clear();inboxReminders=[];inboxReady=false;inboxAt=inboxFullAt=inboxPlanAt=0;inboxCursor=inboxCursorId="";inboxView=null;inboxLastKeys.clear();bell.hidden=true;}
   function paintBell(){bell.hidden=!state.user;const n=inboxAll().filter(x=>!inboxSeen.has(x.key)).length;bell.textContent="🔔"+(n?" "+n:"");bell.setAttribute("aria-label","Сповіщення"+(n?", непрочитаних: "+n:""));bell.classList.toggle("has-unread",n>0);}
   async function markInbox(keys){for(const key of keys)inboxSeen.add(key);paintBell();paintInbox();try{await request("inboxWrite",{seen:Array.from(inboxSeen).slice(-2000)});}catch{}}
   function paintInbox(){
@@ -119,7 +119,7 @@
     try{
       if(inboxActor!==actor){const view=inboxView;resetInbox();inboxView=view;inboxActor=actor;const saved=await request("inboxRead").catch(()=>({seen:[]}));if(state.user?.id!==actor)return;inboxSeen=new Set(saved.seen||[]);}
       const first=!inboxReady,full=first||Date.now()-inboxFullAt>300000,plans=first||force||Date.now()-inboxPlanAt>180000;
-      const old=new Set(inboxAll().map(x=>x.key));
+      const old=new Set(inboxLastKeys);
       let after=full?new Date(Date.now()-7*86400000).toISOString():inboxCursor,afterId=full?"":inboxCursorId;
       const collected=[];
       for(let page=0;page<5;page++){
@@ -134,7 +134,7 @@
       for(const message of collected)inboxItems.set(message.id,message);
       for(const [id,message] of inboxItems)if(Date.parse(message.created_at)<Date.now()-7*86400000)inboxItems.delete(id);
       inboxCursor=after;inboxCursorId=afterId;inboxReady=true;paintBell();paintInbox();
-      const fresh=inboxAll().filter(x=>!old.has(x.key)&&!inboxSeen.has(x.key));
+      const fresh=inboxAll().filter(x=>!old.has(x.key)&&!inboxSeen.has(x.key));inboxLastKeys=new Set(inboxAll().map(x=>x.key));
       if(fresh.length){notice("Нові сповіщення: "+fresh.length);void request("inboxAlert").catch(()=>{});}
       const chat=panel.querySelector(".ru-cloud-messages");if(chat&&state.selected&&collected.some(x=>x.object_id===state.selected&&!old.has("msg:"+x.id)))await refreshChat(state.selected,chat);
     }catch(error){if(error.status===401||error.status===403)resetInbox();}
