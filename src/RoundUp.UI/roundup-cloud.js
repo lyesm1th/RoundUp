@@ -9,7 +9,7 @@
   const state = {
     user: null, objects: [], users: [], selected: null, visits: [], messages: [],
     assignments: [], opened: false, polling: false, notificationAfter: new Date().toISOString(),
-    notificationAfterId: "", notifyCount: 0, objectTab:"overview", routeIds: [], calendarMonth: "", calendarDay: "", filterText: "", stageFilter: ""
+    notificationAfterId: "", notifyCount: 0, objectTab:"overview", responsibleId:null, routeIds: [], calendarMonth: "", calendarDay: "", filterText: "", stageFilter: ""
   };
   const pending = new Map();
   let serial = 0;
@@ -225,7 +225,7 @@
         const card=btn("",()=>openObject(obj.id),"ru-cloud-item");
         const title=el("span","ru-cloud-item-name",obj.title);
         const meta=el("small","",stageName(obj)+" · "+Number(obj.visit_count||0)+" виїзд(ів)"+(obj.status==="pending"?" · без призначення":""));
-        card.append(title,meta);list.append(card);
+        card.append(title,meta,el("small","","Відповідальний: "+(obj.responsible_name||"Не призначено")));list.append(card);
       }
     }
     search.input.addEventListener("input",()=>{state.filterText=search.input.value;paintList();});
@@ -464,7 +464,8 @@
         if(state.user?.role==="admin"&&object.value){
           const response=await api("GET","/v1/objects/"+object.value+"/assignments");
           if(g!==generation||!panel.contains(manager))return;
-          for(const u of response.assignments||[])manager.append(new Option(u.display_name,u.id));
+          for(const u of response.assignments||[])if(u.active!==0)manager.append(new Option(u.display_name,u.id));
+          if(!plan&&response.responsibleId&&Array.from(manager.options).some(o=>o.value===response.responsibleId))manager.value=response.responsibleId;
         }
         if(plan&&Array.from(manager.options).some(o=>o.value===plan.manager_id))manager.value=plan.manager_id;
       }catch(error){notice(error.message,true);}
@@ -618,6 +619,7 @@
     }
     panel.append(nav,el("h3","ru-cloud-object-title",safeText(obj.title)));
     const meta=el("div","ru-cloud-object-meta");
+    meta.append(el("span","","Відповідальний: "+(obj.responsible_name?(obj.responsible_name+(obj.responsible_active?"":" (заблоковано)")):"Не призначено")));
     meta.append(el("strong","",stageName(obj)),el("span","",Number(obj.visit_count||0)+" виїзд(ів)"),el("span","",obj.last_visit?"Останній: "+obj.last_visit:"Ще не відвідано"),el("span","",obj.status==="pending"?"Без призначення":"Призначено"));
     panel.append(meta);
     const localLink=btn("Локальні фото та заміри",()=>{}, "ru-cloud-local-link");
@@ -638,6 +640,7 @@
       ]);
       if (state.selected !== id || !panel.contains(body)) return;
       state.assignments = responses[0].assignments || [];
+      state.responsibleId=responses[0].responsibleId??null;
       state.visits = responses[1].visits || [];
       state.messages = responses[2].messages || [];
       paintDetails(body, obj);
@@ -666,7 +669,24 @@
       const payload={title:title.input.value.trim(),expectedRevision:obj.revision,lat:lat.input.value===""?null:Number(lat.input.value),lon:lon.input.value===""?null:Number(lon.input.value)};
       await api("PATCH","/v1/objects/"+obj.id,payload);await loadObjects();if(state.opened&&state.selected===obj.id&&panel.contains(body)){openObject(obj.id,false);notice("Дані об’єкта збережено.");}
     }));overview.append(title.wrapper,lat.wrapper,lon.wrapper,saveObject);
-    overview.append(el("h4", "", "Відповідальні"));
+    overview.append(el("h4","","Відповідальний менеджер"));
+    if(state.user?.role==="admin"){
+      const responsible=el("select");responsible.setAttribute("aria-label","Відповідальний менеджер");
+      responsible.append(new Option("Не призначено",""));
+      for(const u of state.users.filter(u=>u.active||u.id===state.responsibleId)){
+        const option=new Option(u.display_name+(u.active?"":" (заблоковано)"),u.id);option.disabled=!u.active;responsible.append(option);
+      }
+      responsible.value=state.responsibleId||"";
+      const assign=btn("Призначити відповідального",()=>busy(assign,async()=>{
+        await api("PUT","/v1/objects/"+obj.id+"/responsible",{userId:responsible.value||null});
+        await loadObjects();if(state.opened&&state.selected===obj.id&&panel.contains(body)){openObject(obj.id,false);notice("Відповідального менеджера збережено.");}
+      }),"is-primary");
+      overview.append(responsible,assign,el("p","ru-cloud-muted","Призначений менеджер отримає доступ до об’єкта. Інші менеджери з доступом залишаться без змін."));
+    }else{
+      const u=state.assignments.find(x=>x.id===state.responsibleId);
+      overview.append(el("p","",u?u.display_name+(u.active?"":" (заблоковано)"):"Не призначено"));
+    }
+    overview.append(el("h4","","Менеджери з доступом"));
     if (state.user?.role === "admin") {
       const assigned = new Set(state.assignments.map(a => a.id));
       const checkboxes = [];

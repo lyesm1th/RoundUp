@@ -28,6 +28,7 @@ function mockDb(user = { id: managerId, display_name: "Олег", role: "manager
           if (sql.includes("SELECT can_edit FROM object_access")) return opts.canEdit ?? null;
           if (sql.includes("SELECT id,created_by FROM objects")) return opts.existingObject ?? null;
           if (sql.includes("SELECT id FROM objects WHERE id")) return opts.objectExists ?? null;
+          if (sql.includes("SELECT id FROM users WHERE id=? AND role=")) return opts.responsibleManager ?? null;
           if (sql.includes("SELECT manager_id FROM visits")) return null;
           if (sql.includes("SELECT sender_id FROM messages")) return null;
           return null;
@@ -205,4 +206,33 @@ test("calendar query includes object ACL and only personal plans for managers",a
   const q=db.calls.find(x=>x.sql?.includes("FROM planned_visits p JOIN objects"));
   assert.ok(q.sql.includes("object_access"));
   assert.deepEqual(q.args,["2026-12-%","","manager",managerId,"manager",managerId,managerId]);
+});
+
+test("manager cannot set the primary responsible manager",async()=>{
+  const db=mockDb();
+  const result=await jsonResponse(makeRequest("/v1/objects/"+validId+"/responsible","PUT",{userId:managerId},bearer),db);
+  assert.equal(result.status,403);
+  assert.ok(!db.calls.some(x=>x.sql?.startsWith("INSERT INTO object_responsible")));
+});
+test("director appoints a responsible manager without deleting other access",async()=>{
+  const db=mockDb({id:validId,display_name:"Director",role:"admin"},{objectExists:{id:validId},responsibleManager:{id:managerId}});
+  const result=await jsonResponse(makeRequest("/v1/objects/"+validId+"/responsible","PUT",{userId:managerId},bearer),db);
+  assert.equal(result.status,200);
+  assert.equal(result.body.responsibleId,managerId);
+  assert.ok(db.calls.some(x=>x.sql?.startsWith("INSERT INTO object_access")));
+  assert.ok(db.calls.some(x=>x.sql?.startsWith("INSERT INTO object_responsible")));
+  assert.ok(!db.calls.some(x=>x.sql?.startsWith("DELETE FROM object_access")));
+});
+test("director cannot appoint a blocked or unknown manager",async()=>{
+  const db=mockDb({id:validId,display_name:"Director",role:"admin"},{objectExists:{id:validId}});
+  const result=await jsonResponse(makeRequest("/v1/objects/"+validId+"/responsible","PUT",{userId:managerId},bearer),db);
+  assert.equal(result.status,400);
+  assert.ok(!db.calls.some(x=>x.sql?.startsWith("INSERT INTO object_access")));
+});
+test("clearing responsibility does not revoke object access",async()=>{
+  const db=mockDb({id:validId,display_name:"Director",role:"admin"},{objectExists:{id:validId}});
+  const result=await jsonResponse(makeRequest("/v1/objects/"+validId+"/responsible","PUT",{userId:null},bearer),db);
+  assert.equal(result.status,200);
+  assert.equal(result.body.responsibleId,null);
+  assert.ok(!db.calls.some(x=>x.sql?.startsWith("DELETE FROM object_access")));
 });
