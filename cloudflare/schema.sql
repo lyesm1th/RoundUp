@@ -120,3 +120,19 @@ CREATE TABLE IF NOT EXISTS planned_visits (
 );
 CREATE INDEX IF NOT EXISTS idx_planned_visits_date ON planned_visits(planned_date,manager_id,status);
 CREATE INDEX IF NOT EXISTS idx_planned_visits_object ON planned_visits(object_id,planned_date);
+
+-- One primary responsible manager; other object ACL entries remain independent.
+CREATE TABLE IF NOT EXISTS object_responsible (
+  object_id TEXT PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
+  user_id TEXT REFERENCES users(id),
+  assigned_by TEXT NOT NULL REFERENCES users(id),
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_object_responsible_user ON object_responsible(user_id);
+-- Existing objects with exactly one active assigned manager have an unambiguous owner.
+-- Explicitly cleared rows are retained, so future migrations never restore them.
+INSERT OR IGNORE INTO object_responsible(object_id,user_id,assigned_by,updated_at)
+SELECT a.object_id,MIN(a.user_id),MIN(a.assigned_by),MAX(a.assigned_at)
+FROM object_access a JOIN users u ON u.id=a.user_id
+WHERE u.active=1 AND u.role='manager'
+GROUP BY a.object_id HAVING COUNT(*)=1;

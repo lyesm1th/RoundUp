@@ -249,7 +249,7 @@ async function rotateUserToken(db, id) {
 async function listObjects(db, user, url) {
   const after = url.searchParams.get("after") || "";
   if (after && !isId(after)) bad(400, "Некоректний курсор сторінки");
-  const sql = "SELECT o.*,COALESCE(c.stage,'new') AS crm_stage,COALESCE(c.revision,0) AS crm_revision,(SELECT COUNT(*) FROM visits v WHERE v.object_id=o.id) AS visit_count,(SELECT MAX(v.visit_date) FROM visits v WHERE v.object_id=o.id) AS last_visit FROM objects o LEFT JOIN object_crm c ON c.object_id=o.id WHERE o.id>? AND " + objectVisibilitySql() + " ORDER BY o.id LIMIT 201";
+  const sql = "SELECT o.*,COALESCE(c.stage,'new') AS crm_stage,COALESCE(c.revision,0) AS crm_revision,(SELECT COUNT(*) FROM visits v WHERE v.object_id=o.id) AS visit_count,(SELECT MAX(v.visit_date) FROM visits v WHERE v.object_id=o.id) AS last_visit,r.user_id AS responsible_id,ru.display_name AS responsible_name,ru.active AS responsible_active FROM objects o LEFT JOIN object_crm c ON c.object_id=o.id LEFT JOIN object_responsible r ON r.object_id=o.id LEFT JOIN users ru ON ru.id=r.user_id WHERE o.id>? AND " + objectVisibilitySql() + " ORDER BY o.id LIMIT 201";
   const { results = [] } = await db.prepare(sql).bind(after, user.role, user.id, user.id).all();
   const items = results.slice(0, 200);
   return respond({ objects: items, nextAfter: results.length > 200 ? items[items.length - 1].id : null });
@@ -306,13 +306,37 @@ async function setAssignments(db, request, actor, id) {
     db.prepare("UPDATE objects SET status='assigned',revision=revision+1,updated_at=? WHERE id=?").bind(date, id)
   ];
   for (const uid of data.userIds) statements.push(db.prepare("INSERT INTO object_access(object_id,user_id,can_edit,assigned_by,assigned_at) VALUES(?,?,1,?,?)").bind(id, uid, actor.id, date));
+  statements.push(db.prepare("UPDATE object_responsible SET user_id=NULL,assigned_by=?,updated_at=? WHERE object_id=? AND user_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM object_access a WHERE a.object_id=object_responsible.object_id AND a.user_id=object_responsible.user_id)").bind(actor.id,date,id));
   statements.push(db.prepare("INSERT INTO activity(id,object_id,actor_id,kind,created_at) VALUES(?,?,?,'assignments_changed',?)").bind(randomId(), id, actor.id, date));
   await db.batch(statements);
   return respond({ objectId: id, userIds: data.userIds });
 }
+async function setResponsible(db, request, actor, id) {
+  const obj=await db.prepare("SELECT id FROM objects WHERE id=?").bind(id).first();
+  if(!obj) bad(404,"Об'єкт не знайдено");
+  const data=await inputJSON(request);
+  if(data.userId!==null && !isId(data.userId)) bad(400,"Оберіть менеджера або зніміть відповідальність");
+  const userId=data.userId;
+  if(userId!==null) {
+    const manager=await db.prepare("SELECT id FROM users WHERE id=? AND role='manager' AND active=1").bind(userId).first();
+    if(!manager) bad(400,"Менеджера не знайдено або заблоковано");
+  }
+  const date=now(),statements=[];
+  if(userId!==null) {
+    statements.push(db.prepare("INSERT INTO object_access(object_id,user_id,can_edit,assigned_by,assigned_at) VALUES(?,?,1,?,?) ON CONFLICT(object_id,user_id) DO UPDATE SET can_edit=1").bind(id,userId,actor.id,date));
+    statements.push(db.prepare("UPDATE objects SET status='assigned',revision=revision+1,updated_at=? WHERE id=?").bind(date,id));
+  } else {
+    statements.push(db.prepare("UPDATE objects SET revision=revision+1,updated_at=? WHERE id=?").bind(date,id));
+  }
+  statements.push(db.prepare("INSERT INTO object_responsible(object_id,user_id,assigned_by,updated_at) VALUES(?,?,?,?) ON CONFLICT(object_id) DO UPDATE SET user_id=excluded.user_id,assigned_by=excluded.assigned_by,updated_at=excluded.updated_at").bind(id,userId,actor.id,date));
+  statements.push(db.prepare("INSERT INTO activity(id,object_id,actor_id,kind,created_at) VALUES(?,?,?,'responsible_changed',?)").bind(randomId(),id,actor.id,date));
+  await db.batch(statements);
+  return respond({objectId:id,responsibleId:userId});
+}
 async function getAssignments(db, id) {
-  const { results = [] } = await db.prepare("SELECT u.id,u.display_name,a.can_edit,a.assigned_at FROM object_access a JOIN users u ON a.user_id=u.id WHERE a.object_id=? ORDER BY u.display_name").bind(id).all();
-  return respond({ assignments: results });
+  const { results = [] } = await db.prepare("SELECT u.id,u.display_name,u.active,a.can_edit,a.assigned_at FROM object_access a JOIN users u ON a.user_id=u.id WHERE a.object_id=? ORDER BY u.display_name").bind(id).all();
+  const responsible=await db.prepare("SELECT user_id FROM object_responsible WHERE object_id=?").bind(id).first();
+  return respond({ assignments: results,responsibleId:responsible?.user_id??null });
 }
 async function listVisits(db, id) {
   const { results = [] } = await db.prepare("SELECT v.*,u.display_name AS manager_name FROM visits v JOIN users u ON u.id=v.manager_id WHERE v.object_id=? ORDER BY v.visit_date DESC, v.created_at DESC LIMIT 200").bind(id).all();
@@ -497,6 +521,7 @@ async function route(request, env) {
     }
     if (path.length === 4 && path[3] === "stage" && method === "PATCH") return changeStage(db,request,user,id);
     if (path.length === 4 && path[3] === "plans" && method === "POST") return createPlan(db,request,user,id);
+    if (path.length === 4 && path[3] === "responsible" && method === "PUT") { adminOnly(user); return setResponsible(db,request,user,id); }
     if (path.length === 4 && path[3] === "assignments") {
       if (method === "PUT") { adminOnly(user); return setAssignments(db, request, user, id); }
       if (method === "GET") { await visibleObject(db, user, id); return getAssignments(db, id); }
