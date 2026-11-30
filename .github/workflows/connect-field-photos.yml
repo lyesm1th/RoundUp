@@ -1,0 +1,54 @@
+name: Connect RoundUp private R2 photos
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/connect-field-photos.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: roundup-field-deploy
+  cancel-in-progress: false
+jobs:
+  connect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Provision private photo bucket and deploy existing API
+        working-directory: cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund --no-package-lock
+          node prepare-deployment.mjs
+          node --input-type=module <<'JS'
+          import {readFileSync,writeFileSync} from 'node:fs';
+          const name='roundup-field-photos';
+          const account=process.env.CLOUDFLARE_ACCOUNT_ID;
+          const token=process.env.CLOUDFLARE_API_TOKEN;
+          const url='https://api.cloudflare.com/client/v4/accounts/'+encodeURIComponent(account)+'/r2/buckets';
+          async function request(path,method='GET',body) {
+            const res=await fetch(url+path,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
+            const result=await res.json();
+            return {status:res.status,ok:res.ok&&result.success,result:result.result,codes:(result.errors||[]).map(e=>e.code)};
+          }
+          let bucket=await request('/'+name);
+          if(bucket.status===404){
+            const created=await request('','POST',{name});
+            if(!created.ok)throw Error('R2 create failed: HTTP '+created.status+' codes '+created.codes.join(','));
+            bucket=await request('/'+name);
+          }
+          if(!bucket.ok)throw Error('R2 bucket access failed: HTTP '+bucket.status+' codes '+bucket.codes.join(','));
+          const config=JSON.parse(readFileSync('wrangler.jsonc','utf8'));
+          config.r2_buckets=[{binding:'PHOTOS',bucket_name:name}];
+          writeFileSync('wrangler.jsonc',JSON.stringify(config,null,2)+'\n');
+          console.log('Confirmed R2 bucket and PHOTOS binding: '+name);
+          JS
+          npx wrangler deploy --keep-vars
+          echo "R2 photo binding deployed"
