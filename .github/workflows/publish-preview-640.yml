@@ -1,0 +1,60 @@
+name: Publish RoundUp 6.4.0 preview (reuse existing build)
+on:
+  push:
+    branches: [release/6.4.0-preview.1]
+    paths: ['.github/workflows/publish-preview-640.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: roundup-preview-640
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Retrieve previously successful Windows build
+        run: |
+          set -euo pipefail
+          gh run view 46386861052 --json headSha,conclusion | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["headSha"]=="03f0035aa3cb8dfc74a1b59473a20a763b23f7b8" and r["conclusion"]=="success"'
+          gh run download 46386861052 --name RoundUp-Installer-and-App-win-x64 --dir release
+      - name: Prepare preview package without stable installer
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib,json,pathlib
+          root=pathlib.Path('release')
+          manifest=root/'roundup-update.json'
+          data=json.loads(manifest.read_text(encoding='utf-8-sig'))
+          archive=root/'RoundUp-App-win-x64.zip'
+          with archive.open('rb') as f:
+              digest=hashlib.file_digest(f,'sha256').hexdigest()
+          assert digest == data['sha256'].lower()
+          assert data['archive']==archive.name and data['executable']=='RoundUp.exe'
+          data['version']='v6.4.0-preview.1'
+          manifest.write_text(json.dumps(data,indent=2)+'\n',encoding='utf-8')
+          PY
+          cat > release/README-preview.txt <<'EOF'
+          RoundUp 6.4.0-preview.1
+          This is an opt-in preview of shared workspace Phase 1 from commit 03f0035.
+          Use a dedicated Windows test account or VM, not the normal RoundUp account.
+          The app uses %LOCALAPPDATA%\RoundUp for data even when extracted elsewhere.
+          Extract the entire RoundUp-App-win-x64.zip to a separate directory.
+          Run RoundUp.exe directly. Do not use the stable launcher or installer.
+          Workspace API is the existing live service. Use authorized accounts only.
+          Do not create dummy records in the production workspace.
+          Cloud photo, route and coverage synchronization are not included.
+          EOF
+      - name: Publish opt-in prerelease without changing latest
+        run: |
+          set -euo pipefail
+          tag=v6.4.0-preview.1
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite."
+            exit 1
+          fi
+          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/README-preview.txt --target 03f0035aa3cb8dfc74a1b59473a20a763b23f7b8 --prerelease --latest=false --title "RoundUp 6.4.0-preview.1 — Shared workspace" --notes "Opt-in Windows preview from the previously successful build. Extract the ZIP and run RoundUp.exe in a dedicated Windows test account or VM. Do not install over the stable version. No stable launcher or installer included. Shared workspace Phase 1; physical multi-PC verification pending."
