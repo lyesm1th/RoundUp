@@ -153,12 +153,25 @@ internal static class ReleaseUpdater
         try
         {
             setStatus("Завантаження оновлення…");
-            using (var response = await Client.GetAsync(release.DownloadUrl,
-                        HttpCompletionOption.ResponseHeadersRead))
+            for (var attempt = 1; ; attempt++)
             {
-                response.EnsureSuccessStatusCode();
-                await using var file = File.Create(zipPath);
-                await response.Content.CopyToAsync(file);
+                try
+                {
+                    using var request = new HttpRequestMessage(HttpMethod.Get, release.DownloadUrl);
+                    request.Headers.Accept.ParseAdd("application/octet-stream");
+                    using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+                    response.EnsureSuccessStatusCode();
+                    await using var file = File.Create(zipPath);
+                    await response.Content.CopyToAsync(file);
+                    break;
+                }
+                catch (Exception error) when (attempt < 2 && (error is HttpRequestException || error is TaskCanceledException || error is IOException))
+                {
+                    LauncherLog.Write("download-retry: " + error.GetType().Name + " " + error.Message);
+                    if (File.Exists(zipPath)) File.Delete(zipPath);
+                    setStatus("Повторна спроба завантаження…");
+                    await Task.Delay(1200);
+                }
             }
 
             setStatus("Перевірка цілісності пакета…");

@@ -10,9 +10,9 @@ namespace RoundUp.Launcher;
 
 internal sealed class LauncherForm : Form
 {
-    private static readonly Color Background = Color.FromArgb(12, 21, 29);
-    private static readonly Color Surface = Color.FromArgb(22, 36, 47);
-    private static readonly Color Stroke = Color.FromArgb(45, 65, 78);
+    private static readonly Color Background = Color.FromArgb(13, 33, 40);
+    private static readonly Color Surface = Color.FromArgb(19, 42, 52);
+    private static readonly Color Stroke = Color.FromArgb(48, 77, 87);
     private static readonly Color Muted = Color.FromArgb(154, 174, 184);
     private static readonly Color Mint = Color.FromArgb(100, 226, 176);
     private static readonly Color White = Color.FromArgb(239, 248, 246);
@@ -24,6 +24,8 @@ internal sealed class LauncherForm : Form
     private readonly RoundedButton primary = new(true);
     private readonly RoundedButton retry = new(false);
     private readonly ProgressBar progress = new();
+    private Color indicator = Mint;
+    private Panel? indicatorControl;
     private ReleaseInfo? latest;
     private bool busy;
 
@@ -82,6 +84,7 @@ internal sealed class LauncherForm : Form
             Size = new Size(542, 140),
             FillColor = Surface,
             BorderColor = Stroke,
+            BackColor = Background,
             CornerRadius = 18
         };
         Controls.Add(statusCard);
@@ -95,9 +98,10 @@ internal sealed class LauncherForm : Form
         stateDot.Paint += (_, e) =>
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using var brush = new SolidBrush(Mint);
+            using var brush = new SolidBrush(indicator);
             e.Graphics.FillEllipse(brush, 3, 3, 13, 13);
         };
+        indicatorControl = stateDot;
         statusCard.Controls.Add(stateDot);
 
         statusTitle.Text = "Перевірка оновлень";
@@ -165,9 +169,7 @@ internal sealed class LauncherForm : Form
 
     protected override void OnPaintBackground(PaintEventArgs e)
     {
-        using var gradient = new LinearGradientBrush(ClientRectangle,
-            Color.FromArgb(18, 37, 44), Background, LinearGradientMode.Vertical);
-        e.Graphics.FillRectangle(gradient, ClientRectangle);
+        e.Graphics.Clear(Background);
     }
 
     private RoundedPanel CreateVersionCard(int x, string caption, out Label value)
@@ -176,8 +178,9 @@ internal sealed class LauncherForm : Form
         {
             Location = new Point(x, 289),
             Size = new Size(264, 65),
-            FillColor = Color.FromArgb(18, 30, 40),
-            BorderColor = Color.FromArgb(31, 48, 59),
+            FillColor = Color.FromArgb(17, 39, 48),
+            BorderColor = Color.FromArgb(43, 68, 78),
+            BackColor = Background,
             CornerRadius = 13
         };
         panel.Controls.Add(new Label
@@ -204,22 +207,46 @@ internal sealed class LauncherForm : Form
     private static void PaintRoundUpLogo(object? sender, PaintEventArgs e)
     {
         var g = e.Graphics;
+        g.Clear(Background);
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        using var tile = Drawing.MakeRounded(new Rectangle(1, 1, 76, 76), 20);
-        using var tileBrush = new LinearGradientBrush(new Rectangle(0, 0, 78, 78),
-            Color.FromArgb(59, 156, 125), Color.FromArgb(16, 81, 78), 48f);
-        g.FillPath(tileBrush, tile);
-        using var path = new GraphicsPath();
-        path.AddEllipse(23, 15, 32, 32);
-        path.AddLine(51, 39, 39, 64);
-        path.AddLine(39, 64, 27, 39);
-        path.CloseFigure();
-        using var outer = new SolidBrush(Color.FromArgb(134, 247, 197));
-        g.FillPath(outer, path);
-        using var inner = new SolidBrush(Color.FromArgb(18, 67, 66));
-        g.FillEllipse(inner, 31, 23, 16, 16);
-        using var white = new SolidBrush(Color.FromArgb(223, 252, 240));
-        g.FillEllipse(white, 35, 27, 8, 8);
+        var saved = g.Save();
+        try
+        {
+            var bounds = ((Control)sender!).ClientRectangle;
+            g.ScaleTransform(bounds.Width / 80f, bounds.Height / 80f);
+            using var tile = Drawing.MakeRounded(new Rectangle(1, 1, 78, 78), 19);
+            using var gradient = new LinearGradientBrush(new Rectangle(0, 0, 80, 80),
+                Color.FromArgb(27, 115, 108), Color.FromArgb(8, 47, 52), 48f);
+            g.FillPath(gradient, tile);
+            using var outline = new Pen(Color.FromArgb(48, 148, 134), 0.9f);
+            g.DrawPath(outline, tile);
+            // One coherent route stroke, behind a continuous map-pin silhouette.
+            using var route = new GraphicsPath();
+            route.StartFigure();
+            route.AddLine(17, 56, 51, 56);
+            route.AddBezier(51, 56, 65, 56, 65, 68, 51, 68);
+            route.AddLine(51, 68, 33, 68);
+            route.AddBezier(33, 68, 28, 68, 26, 71, 26, 74);
+            using var routePen = new Pen(Color.FromArgb(67, 209, 183), 3.6f)
+            { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+            g.DrawPath(routePen, route);
+            using var node = new SolidBrush(Color.FromArgb(224, 255, 241));
+            g.FillEllipse(node, 12, 52, 8, 8);
+            using var center = new SolidBrush(Color.FromArgb(14, 79, 76));
+            g.FillEllipse(center, 14, 54, 4, 4);
+            using var pin = new GraphicsPath(FillMode.Alternate);
+            pin.StartFigure();
+            pin.AddBezier(40, 10, 31, 10, 24, 17, 24, 27);
+            pin.AddBezier(24, 27, 24, 38, 35, 48, 40, 55);
+            pin.AddBezier(40, 55, 45, 48, 56, 38, 56, 27);
+            pin.AddBezier(56, 27, 56, 17, 49, 10, 40, 10);
+            pin.CloseFigure();
+            pin.AddEllipse(33, 20, 14, 14);
+            using var pinFill = new LinearGradientBrush(new Rectangle(24, 10, 32, 45),
+                Color.FromArgb(143, 250, 201), Color.FromArgb(44, 211, 139), LinearGradientMode.Vertical);
+            g.FillPath(pinFill, pin);
+        }
+        finally { g.Restore(saved); }
     }
 
     private void SetBusy(bool value)
@@ -234,6 +261,7 @@ internal sealed class LauncherForm : Form
     {
         if (busy) return;
         SetBusy(true);
+        indicator = Mint; indicatorControl?.Invalidate();
         statusTitle.Text = "Перевіряємо оновлення";
         statusDetail.Text = "Шукаємо останню збірку RoundUp на GitHub…";
         installedVersion.Text = ReleaseUpdater.InstalledVersion ?? "Не встановлена";
@@ -261,6 +289,7 @@ internal sealed class LauncherForm : Form
         }
         catch (Exception ex)
         {
+            indicator = Color.FromArgb(238, 185, 102); indicatorControl?.Invalidate();
             latest = null;
             LauncherLog.Write("update-check-failed: " + ex);
             statusTitle.Text = ReleaseUpdater.InstalledVersion is not null
@@ -291,6 +320,8 @@ internal sealed class LauncherForm : Form
             ReleaseUpdater.UpdateAvailable(ReleaseUpdater.InstalledVersion, latest.Tag))
         {
             SetBusy(true);
+            indicator = Mint; indicatorControl?.Invalidate();
+            statusTitle.Text = "Встановлення оновлення";
             try
             {
                 await ReleaseUpdater.InstallAsync(latest, message => statusDetail.Text = message);
@@ -303,8 +334,10 @@ internal sealed class LauncherForm : Form
             catch (Exception ex)
             {
                 LauncherLog.Write("installation-failed: " + ex);
+                indicator = Color.FromArgb(255, 132, 132); indicatorControl?.Invalidate();
                 statusTitle.Text = "Помилка оновлення";
-                statusDetail.Text = "Попередню версію збережено. Повторіть спробу.";
+                statusDetail.Text = (ex is System.Net.Http.HttpRequestException http && http.StatusCode.HasValue ? "HTTP " + (int)http.StatusCode.Value : ex.GetType().Name) + ". Попередню версію збережено.";
+                progress.Visible = false;
                 MessageBox.Show(ex.Message, "RoundUp — оновлення",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
@@ -383,6 +416,7 @@ internal sealed class RoundedPanel : Panel
     protected override void OnPaint(PaintEventArgs e)
     {
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        e.Graphics.Clear(Parent?.BackColor ?? BackColor);
         using var path = Drawing.MakeRounded(new Rectangle(1, 1, Width - 3, Height - 3), CornerRadius);
         using var fill = new SolidBrush(FillColor);
         using var stroke = new Pen(BorderColor, 1f);
@@ -400,6 +434,8 @@ internal sealed class RoundedButton : Button
         this.accent = accent;
         FlatStyle = FlatStyle.Flat;
         FlatAppearance.BorderSize = 0;
+        BackColor = Color.FromArgb(13, 33, 40);
+        UseVisualStyleBackColor = false;
         Cursor = Cursors.Hand;
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
                  ControlStyles.OptimizedDoubleBuffer, true);
@@ -408,6 +444,7 @@ internal sealed class RoundedButton : Button
     protected override void OnPaint(PaintEventArgs e)
     {
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        e.Graphics.Clear(Parent?.BackColor ?? BackColor);
         var normal = accent ? Color.FromArgb(100, 226, 176) : Color.FromArgb(38, 57, 69);
         var inactive = Color.FromArgb(55, 69, 76);
         using var fill = new SolidBrush(Enabled ? normal : inactive);

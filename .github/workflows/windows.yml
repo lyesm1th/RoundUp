@@ -280,7 +280,7 @@ jobs:
           with (root/m['archive']).open('rb') as f:
               assert hashlib.file_digest(f,'sha256').hexdigest()==m['sha256'].lower()
           PY
-          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Надійне оновлення" --notes "Лаунчер спочатку читає публічний маніфест стабільного релізу без GitHub REST API, а при помилці використовує API. Перевірка SHA-256 та резервне копіювання збережені. Більш інформативна діагностика мережевих помилок. Наявні дані не змінено."
+          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Новий лаунчер" --notes "Оновлений знак геомітки з маршрутом, рівний темно-бірюзовий фон без прямокутних артефактів, узгоджені кольори карток і кнопок, коректний індикатор помилки та повторна спроба завантаження пакета. Дані та Cloudflare не змінено."
           gh release edit "$tag" --draft=false --latest
 
   ui-only:
