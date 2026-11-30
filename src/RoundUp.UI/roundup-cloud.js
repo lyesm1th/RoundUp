@@ -690,6 +690,15 @@
     }
     object.addEventListener("change",fillManagers);await fillManagers();
   }
+  function routeChunks(items){
+    const chunks=[];for(let i=0;i<items.length;i+=9)chunks.push(items.slice(i,i+9));return chunks;
+  }
+  function routeGoogleUrl(chunk){
+    const coords=o=>Number(o.lat).toFixed(6)+","+Number(o.lon).toFixed(6);
+    const params=new URLSearchParams({api:"1",destination:coords(chunk.at(-1)),travelmode:"driving"});
+    if(chunk.length>1)params.set("waypoints",chunk.slice(0,-1).map(coords).join("|"));
+    return "https://www.google.com/maps/dir/?"+params.toString();
+  }
   function showRoute() {
     state.selected=null;panel.replaceChildren();heading("Маршрут об'їзду");
     const items=state.routeIds.map(id=>state.objects.find(o=>o.id===id)).filter(o=>o&&o.lat!=null&&o.lon!=null);
@@ -698,22 +707,16 @@
       const row=el("div","ru-cloud-metric");row.append(el("span","",(i+1)+". "+o.title),btn("×",()=>{state.routeIds=state.routeIds.filter(id=>id!==o.id);syncPins();showRoute();}));panel.append(row);
     });
     if(!items.length)panel.append(el("p","ru-cloud-muted","Виберіть точки на карті."));
-    const coords=o=>Number(o.lat).toFixed(6)+","+Number(o.lon).toFixed(6);
-    if(items.length===1){
-      const a=el("a","ru-cloud-btn is-primary","Відкрити точку в Google Maps");
-      a.href="https://www.google.com/maps/search/?api=1&query="+encodeURIComponent(coords(items[0]));a.target="_blank";a.rel="noopener noreferrer";panel.append(a);
+    const chunks=routeChunks(items);
+    if(items.length)panel.append(el("p","ru-cloud-muted","Кожна частина: Моє місцезнаходження + до 9 об’єктів (максимум 10 точок)."));
+    for(const [i,chunk] of chunks.entries()){
+      const a=el("a","ru-cloud-btn is-primary",(chunks.length>1?"Google Maps · частина "+(i+1):"Прокласти маршрут у Google Maps")+" · "+(chunk.length+1)+" точок");
+      a.href=routeGoogleUrl(chunk);a.target="_blank";a.rel="noopener noreferrer";panel.append(a);
+      panel.append(el("small","ru-cloud-muted","Моє місцезнаходження → "+chunk.map(o=>o.title).join(" → ")));
     }
-    // Google Maps URL supports a limited number of intermediate waypoints on mobile.
-    for(let i=0;i<items.length-1;i+=4){
-      const chunk=items.slice(i,i+5);
-      const params=new URLSearchParams({api:"1",origin:coords(chunk[0]),destination:coords(chunk.at(-1)),travelmode:"driving"});
-      if(chunk.length>2)params.set("waypoints",chunk.slice(1,-1).map(coords).join("|"));
-      const a=el("a","ru-cloud-btn is-primary",items.length>5?"Google Maps · частина "+(Math.floor(i/4)+1):"Прокласти маршрут у Google Maps");
-      a.href="https://www.google.com/maps/dir/?"+params.toString();a.target="_blank";a.rel="noopener noreferrer";panel.append(a);
-    }
-    if(items.length>5)panel.append(el("p","ru-cloud-muted","Довгий маршрут розділено на частини зі спільною кінцевою/початковою точкою."));
+    if(items.length)panel.append(el("p","ru-cloud-muted","Google Maps визначає старт при відкритті посилання. На телефоні використовуйте додаток Google Maps; мобільний браузер може обмежувати кількість зупинок."));
     if(items.length>2)panel.append(btn("Оптимізувати порядок",()=>{state.routeIds=optimizedRoute(items).map(o=>o.id);syncPins();showRoute();},"is-primary"));
-    if(items.length>1)panel.append(el("p","ru-cloud-muted","Орієнтовна довжина по прямій: "+(routeLength(items)/1000).toFixed(1)+" км. Дорожній маршрут розраховує Google Maps."));
+    if(items.length>1)panel.append(el("p","ru-cloud-muted","Відстань між об’єктами по прямій: "+(routeLength(items)/1000).toFixed(1)+" км (без поточного місцезнаходження). Дорожній маршрут розраховує Google Maps."));
     panel.append(btn("Очистити маршрут",()=>{state.routeIds=[];syncPins();showRoute();}),btn("Повернутися до карти",closePanel));
   }
 

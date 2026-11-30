@@ -347,12 +347,38 @@ jobs:
         run: |
           set -euo pipefail
           node --check src/RoundUp.UI/roundup-cloud.js
+          node --check src/RoundUp.UI/app.js
+          node <<'NODE'
+          const assert=require('node:assert/strict'),fs=require('node:fs');
+          const local=fs.readFileSync('src/RoundUp.UI/app.js','utf8');
+          const shared=fs.readFileSync('src/RoundUp.UI/roundup-cloud.js','utf8');
+          const localFns=new Function('_e',local.slice(local.indexOf('function xt(){'),local.indexOf('function ye(){'))+';return {xt,Mt};');
+          const cloudFns=new Function(shared.slice(shared.indexOf('  function routeChunks('),shared.indexOf('  function showRoute()'))+';return {routeChunks,routeGoogleUrl};')();
+          for(const count of [0,1,8,9,10,18,19,27,100]){
+           const items=Array.from({length:count},(_,i)=>({id:i,lat:49+i/1000,lon:24+i/1000,geo:{lat:49+i/1000,lng:24+i/1000}}));
+           const lf=localFns(()=>items),lc=lf.xt(),cc=cloudFns.routeChunks(items);
+           for(const [chunks,link] of [[lc.map(x=>x.points),c=>lf.Mt({points:c})],[cc,cloudFns.routeGoogleUrl]]){
+            assert.equal(chunks.length,Math.ceil(count/9));
+            assert.deepEqual(chunks.flat().map(x=>x.id),items.map(x=>x.id));
+            for(const [i,chunk] of chunks.entries()){
+             assert.equal(chunk.length,Math.min(9,count-i*9));
+             const url=new URL(link(chunk));assert.equal(url.pathname,'/maps/dir/');assert.equal(url.searchParams.has('origin'),false);
+             assert.equal(url.searchParams.get('travelmode'),'driving');assert.equal(url.searchParams.get('api'),'1');
+             const waypoints=(url.searchParams.get('waypoints')||'').split('|').filter(Boolean);
+             assert.equal(waypoints.length,chunk.length-1);
+             const coordinates=[...waypoints,url.searchParams.get('destination')].map(s=>s.split(',').map(Number));
+             assert.deepEqual(coordinates,chunk.map(o=>[Number(o.lat.toFixed(6)),Number(o.lon.toFixed(6))]));
+            }
+           }
+          }
+          console.log('PASS: both route modes, 9 destinations, current location, no duplicates or lost stops.');
+          NODE
           version=$(tr -d '\r\n' < release-version.txt)
           previous=$(gh release view --json tagName --jq .tagName)
           [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           if gh release view "$version" >/dev/null 2>&1; then echo "Release already exists"; exit 1; fi
           git fetch --depth=1 origin "refs/tags/$previous"
-          git diff --quiet FETCH_HEAD "$GITHUB_SHA" -- launcher-version.txt src installer legacy assets scripts ':!src/RoundUp.UI/roundup-cloud.js' ':!src/RoundUp.UI/roundup-cloud.css'
+          git diff --quiet FETCH_HEAD "$GITHUB_SHA" -- launcher-version.txt src installer legacy assets scripts ':!src/RoundUp.UI/roundup-cloud.js' ':!src/RoundUp.UI/roundup-cloud.css' ':!src/RoundUp.UI/app.js' ':!src/RoundUp.UI/index.html' ':!scripts/roundup-recovery.ps1' ':!scripts/roundup-cloud-photo-backup.ps1'
           mkdir previous release
           gh release download "$previous" -D previous -p RoundUp-App-win-x64.zip -p roundup-update.json -p RoundUpLauncher.exe -p RoundUpSetup-win-x64.exe
           python3 - <<'PY'
@@ -364,7 +390,7 @@ jobs:
           assert m['archive']=='RoundUp-App-win-x64.zip' and m['executable']=='RoundUp.exe'
           with old.open('rb') as f:
               assert hashlib.file_digest(f,'sha256').hexdigest()==m['sha256'].lower()
-          replacements={f'ui/{name}':pathlib.Path('src/RoundUp.UI')/name for name in ['roundup-cloud.js','roundup-cloud.css']}
+          replacements={f'ui/{name}':pathlib.Path('src/RoundUp.UI')/name for name in ['roundup-cloud.js','roundup-cloud.css','app.js','index.html']}
           seen=set()
           with zipfile.ZipFile(old) as zin,zipfile.ZipFile(out/old.name,'w',compression=zipfile.ZIP_DEFLATED) as zout:
               for entry in zin.infolist():
@@ -389,7 +415,7 @@ jobs:
         run: |
           set -euo pipefail
           tag=$(tr -d '\r\n' < release-version.txt)
-          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Локальні фото в картці" --notes "Картка об’єкта автоматично показує фото відповідного локального виїзду без переходу в інше вікно. За відсутності локальних фото використовує захищене спільне сховище. Локальні примітки до фото відображаються під знімком. Сервер і наявні дані не змінено."
+          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Маршрути по 9 об’єктів" --notes "У локальному й спільному режимах кожен маршрут містить до 9 об’єктів та стартує з поточного місцезнаходження в Google Maps. Без повторів і пропущених точок. Нативний лаунчер та інсталятор без змін."
           gh release edit "$tag" --draft=false --latest
 
   field-economy:
