@@ -267,7 +267,7 @@ internal sealed class LauncherForm : Form
                 ? "Офлайн-режим доступний"
                 : "Збірку поки не знайдено";
             statusDetail.Text = ReleaseUpdater.InstalledVersion is not null
-                ? "Не вдалося перевірити GitHub. Запускайте встановлену програму."
+                ? "Не вдалося отримати оновлення (" + (ex is System.Net.Http.HttpRequestException http && http.StatusCode.HasValue ? "HTTP " + (int)http.StatusCode.Value : ex.GetType().Name) + "). Локальна версія доступна."
                 : "Поки доступний лише лаунчер. Повний інтерпретатор ще не опублікований.";
             availableVersion.Text = "Недоступна";
             primary.Text = ReleaseUpdater.InstalledVersion is not null

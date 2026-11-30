@@ -49,6 +49,53 @@ internal static class ReleaseUpdater
 
     internal static async Task<ReleaseInfo> CheckAsync()
     {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var url = "https://github.com/" + ReleaseRepository + "/releases/latest/download/" + ManifestAsset;
+            var manifest = ParseManifest(await ReadManifestAsync(url, timeout.Token));
+            var tag = "v" + manifest.Version!.Trim().TrimStart('v','V');
+            var zipUrl = "https://github.com/" + ReleaseRepository + "/releases/download/" + tag + "/" + ZipAsset;
+            ValidateDownloadUrl(zipUrl);
+            LauncherLog.Write("update-feed: direct stable manifest " + tag);
+            return new ReleaseInfo(tag, zipUrl, manifest.Sha256!.ToLowerInvariant());
+        }
+        catch (Exception error)
+        {
+            LauncherLog.Write("direct-manifest-failed: " + error.GetType().Name + " " + error.Message);
+        }
+        return await CheckGitHubApiAsync();
+    }
+
+    private static async Task<string> ReadManifestAsync(string url, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Accept.ParseAdd("application/octet-stream");
+        request.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
+        using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken);
+        response.EnsureSuccessStatusCode();
+        if (response.Content.Headers.ContentLength is > 65536)
+            throw new InvalidDataException("Маніфест завеликий.");
+        var text = await response.Content.ReadAsStringAsync(cancellationToken);
+        if (text.Length > 65536) throw new InvalidDataException("Маніфест завеликий.");
+        return text.TrimStart('\uFEFF');
+    }
+
+    private static ReleaseManifest ParseManifest(string text)
+    {
+        var manifest = JsonSerializer.Deserialize<ReleaseManifest>(text,
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        if (manifest is null || !System.Text.RegularExpressions.Regex.IsMatch(manifest.Version?.Trim() ?? "", @"^[vV]?\d+\.\d+\.\d+$") ||
+            !string.Equals(manifest.Archive, ZipAsset, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(manifest.Executable, "RoundUp.exe", StringComparison.OrdinalIgnoreCase) ||
+            manifest.Sha256 is null || manifest.Sha256.Length != 64 ||
+            !manifest.Sha256.All(Uri.IsHexDigit))
+            throw new InvalidDataException("Маніфест оновлення некоректний.");
+        return manifest;
+    }
+
+    private static async Task<ReleaseInfo> CheckGitHubApiAsync()
+    {
         var endpoint = "https://api.github.com/repos/" + ReleaseRepository + "/releases/latest";
         // A stalled network must not trap the user on the launch screen for 20 minutes.
         using var checkTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
@@ -74,18 +121,11 @@ internal static class ReleaseUpdater
 
         ValidateDownloadUrl(zipUrl);
         ValidateDownloadUrl(manifestUrl);
-        var manifestText = await Client.GetStringAsync(manifestUrl, checkTimeout.Token);
-        var manifest = JsonSerializer.Deserialize<ReleaseManifest>(manifestText,
-            new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-        if (manifest is null ||
-            !string.Equals(manifest.Version?.Trim().TrimStart('v', 'V'),
-                tag.TrimStart('v', 'V'), StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(manifest.Archive, ZipAsset, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(manifest.Executable, "RoundUp.exe", StringComparison.OrdinalIgnoreCase) ||
-            manifest.Sha256 is null || manifest.Sha256.Length != 64 ||
-            !manifest.Sha256.All(Uri.IsHexDigit))
-            throw new InvalidDataException("Маніфест оновлення некоректний.");
-        return new ReleaseInfo(tag, zipUrl, manifest.Sha256.ToLowerInvariant());
+        var manifestText = await ReadManifestAsync(manifestUrl, checkTimeout.Token);
+        var manifest = ParseManifest(manifestText);
+        if (!string.Equals(manifest.Version!.Trim().TrimStart('v','V'),tag.TrimStart('v','V'),StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Версії GitHub та маніфесту не збігаються.");
+        return new ReleaseInfo(tag, zipUrl, manifest.Sha256!.ToLowerInvariant());
     }
 
     private static void ValidateDownloadUrl(string url)
