@@ -55,7 +55,7 @@ async function auth(request, db) {
   const match = /^Bearer (ru_[a-f0-9]{64})$/.exec(header);
   if (!match) bad(401, "Потрібна авторизація");
   const digest = await tokenHash(match[1]);
-  const user = await db.prepare("SELECT u.id,u.display_name,u.role FROM api_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.revoked_at IS NULL AND u.active=1").bind(digest).first();
+  const user = await db.prepare("SELECT u.id,u.display_name,u.role,(SELECT login FROM user_credentials WHERE user_id=u.id) AS login FROM api_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.revoked_at IS NULL AND u.active=1 AND NOT EXISTS (SELECT 1 FROM password_sessions p WHERE p.token_id=t.id AND p.expires_at<=?)").bind(digest,now()).first();
   if (!user) bad(401, "Недійсний або відкликаний ключ доступу");
   return user;
 }
@@ -80,23 +80,103 @@ async function editingObject(db, user, id) {
 async function audit(db, objectId, actorId, kind) {
   await db.prepare("INSERT INTO activity(id,object_id,actor_id,kind,created_at) VALUES(?,?,?,?,?)").bind(randomId(), objectId, actorId, kind, now()).run();
 }
+
+const PASSWORD_ITERATIONS = 100000;
+const SESSION_MS = 30 * DAY_MS;
+function loginName(value) {
+  const name = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (!/^[a-z0-9][a-z0-9._@-]{2,79}$/.test(name)) bad(400, "Логін: 3–80 латинських літер, цифр або . _ @ -");
+  return name;
+}
+function newPassword(value) {
+  if (typeof value !== "string" || value.length < 12 || value.length > 128)
+    bad(400, "Пароль має містити від 12 до 128 символів");
+  return value;
+}
+async function derivePassword(password, salt, iterations = PASSWORD_ITERATIONS) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bytes = Uint8Array.from(salt.match(/../g), x => parseInt(x, 16));
+  const result = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: bytes, iterations }, key, 256);
+  return hex(new Uint8Array(result));
+}
+async function makeCredential(data) {
+  const login = loginName(data.login), password = newPassword(data.password);
+  const salt = hex(crypto.getRandomValues(new Uint8Array(16)));
+  return { login, salt, hash: await derivePassword(password, salt) };
+}
+function credentialInsert(db, userId, c, date) {
+  return db.prepare("INSERT INTO user_credentials(user_id,login,salt,password_hash,iterations,updated_at) VALUES(?,?,?,?,?,?)")
+    .bind(userId,c.login,c.salt,c.hash,PASSWORD_ITERATIONS,date);
+}
+async function limitLogin(db, key, max) {
+  const bucket = Math.floor(Date.now() / 900000);
+  const row = await db.prepare("INSERT INTO login_limits(key,bucket,attempts) VALUES(?,?,1) ON CONFLICT(key) DO UPDATE SET attempts=CASE WHEN bucket=excluded.bucket THEN attempts+1 ELSE 1 END,bucket=excluded.bucket RETURNING attempts")
+    .bind(key,bucket).first();
+  if (!row || row.attempts > max) bad(429, "Забагато спроб входу. Повторіть пізніше.");
+}
+async function passwordLogin(request, db) {
+  const data = await inputJSON(request);
+  const login = loginName(data.login);
+  if (typeof data.password !== "string" || data.password.length > 128 || !data.password) bad(401, "Невірний логін або пароль");
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  await limitLogin(db, "ip:" + await tokenHash(ip), 100);
+  await limitLogin(db, "login:" + await tokenHash(login), 10);
+  const row = await db.prepare("SELECT c.*,u.display_name,u.role,u.active FROM user_credentials c JOIN users u ON u.id=c.user_id WHERE c.login=?").bind(login).first();
+  const digest = await derivePassword(data.password, row?.salt || "00000000000000000000000000000000", row?.iterations || PASSWORD_ITERATIONS);
+  if (!row || !constantTimeEqual(digest,row.password_hash) || !row.active) bad(401, "Невірний логін або пароль");
+  const token = randomToken(), id = randomId(), date = now();
+  await db.batch([
+    db.prepare("INSERT INTO api_tokens(id,user_id,token_hash,created_at) VALUES(?,?,?,?)").bind(id,row.user_id,await tokenHash(token),date),
+    db.prepare("INSERT INTO password_sessions(token_id,expires_at) VALUES(?,?)").bind(id,new Date(Date.now()+SESSION_MS).toISOString())
+  ]);
+  return respond({ apiToken: token, user: {id:row.user_id,display_name:row.display_name,role:row.role,login:row.login} });
+}
+async function changeCredential(db, request, actor, targetId) {
+  const data = await inputJSON(request);
+  const self = actor.id === targetId;
+  if (!self) adminOnly(actor);
+  const target = await db.prepare("SELECT id,role,active FROM users WHERE id=?").bind(targetId).first();
+  if (!target || (!self && target.role !== "manager")) bad(404, "Користувача не знайдено");
+  const old = await db.prepare("SELECT * FROM user_credentials WHERE user_id=?").bind(targetId).first();
+  if (self && old) {
+    await limitLogin(db, "change:" + actor.id, 10);
+    if (typeof data.currentPassword !== "string" || data.currentPassword.length > 128 ||
+      !constantTimeEqual(await derivePassword(data.currentPassword,old.salt,old.iterations),old.password_hash))
+      bad(403, "Невірний поточний пароль");
+  }
+  const c = await makeCredential({login: old?.login || data.login, password:data.password});
+  const other = await db.prepare("SELECT user_id FROM user_credentials WHERE login=?").bind(c.login).first();
+  if (other && other.user_id !== targetId) bad(409, "Логін уже зайнято");
+  const date = now();
+  const statements = [
+    db.prepare("INSERT INTO user_credentials(user_id,login,salt,password_hash,iterations,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET salt=excluded.salt,password_hash=excluded.password_hash,iterations=excluded.iterations,updated_at=excluded.updated_at")
+      .bind(targetId,c.login,c.salt,c.hash,PASSWORD_ITERATIONS,date),
+    db.prepare("UPDATE api_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL").bind(date,targetId)
+  ];
+  // Re-authentication required after a password change. Old keys are revoked.
+  await db.batch(statements);
+  return respond({ok:true,login:c.login});
+}
+
 async function bootstrap(request, env) {
   if (!env.ROUNDUP_SETUP_SECRET || env.ROUNDUP_SETUP_SECRET.length < 32) bad(503, "Налаштуйте ROUNDUP_SETUP_SECRET (мінімум 32 символи)");
   if (!constantTimeEqual(request.headers.get("x-roundup-setup-secret"), env.ROUNDUP_SETUP_SECRET)) bad(403, "Недійсний секрет ініціалізації");
   const data = await inputJSON(request);
-  const userId = randomId(), secret = randomToken(), date = now();
+  const credential = data.login !== undefined || data.password !== undefined ? await makeCredential(data) : null;
+  const userId = randomId(), secret = randomToken(), date = now(), tokenId = randomId();
   // setup_guard has one row at most; D1 batch rolls back everything if already bootstrapped.
   try {
     await env.DB.batch([
       env.DB.prepare("INSERT INTO setup_guard (id) VALUES (1)"),
       env.DB.prepare("INSERT INTO users(id,display_name,role,created_at) VALUES(?,?,'admin',?)").bind(userId, str(data.displayName, 100) || "Керівник", date),
-      env.DB.prepare("INSERT INTO api_tokens(id,user_id,token_hash,created_at) VALUES(?,?,?,?)").bind(randomId(), userId, await tokenHash(secret), date)
+      env.DB.prepare("INSERT INTO api_tokens(id,user_id,token_hash,created_at) VALUES(?,?,?,?)").bind(tokenId, userId, await tokenHash(secret), date),
+      ...(credential ? [credentialInsert(env.DB,userId,credential,date),env.DB.prepare("INSERT INTO password_sessions(token_id,expires_at) VALUES(?,?)").bind(tokenId,new Date(Date.now()+SESSION_MS).toISOString())] : [])
     ]);
   } catch (_) { bad(409, "Систему вже ініціалізовано"); }
   return respond({ userId, apiToken: secret, warning: "Збережіть ключ зараз: сервер більше його не покаже" }, 201);
 }
 async function listUsers(db) {
-  const { results } = await db.prepare("SELECT id,display_name,role,active,created_at FROM users ORDER BY created_at").all();
+  const { results } = await db.prepare("SELECT u.id,u.display_name,u.role,u.active,u.created_at,c.login FROM users u LEFT JOIN user_credentials c ON c.user_id=u.id ORDER BY u.created_at").all();
   return respond({ users: results || [] });
 }
 async function createUser(db, request, actor) {
@@ -104,12 +184,49 @@ async function createUser(db, request, actor) {
   const name = str(data.displayName, 100);
   if (name.length < 2) bad(400, "Вкажіть ім'я менеджера");
   if (data.role && data.role !== "manager") bad(400, "Керівник створює лише профілі менеджерів");
+  const credential = data.login !== undefined || data.password !== undefined ? await makeCredential(data) : null;
+  if (credential && await db.prepare("SELECT user_id FROM user_credentials WHERE login=?").bind(credential.login).first()) bad(409, "Логін уже зайнято");
   const id = randomId(), secret = randomToken(), date = now();
   await db.batch([
     db.prepare("INSERT INTO users(id,display_name,role,created_by,created_at) VALUES(?,?,'manager',?,?)").bind(id, name, actor.id, date),
-    db.prepare("INSERT INTO api_tokens(id,user_id,token_hash,created_at) VALUES(?,?,?,?)").bind(randomId(), id, await tokenHash(secret), date)
+    ...(credential ? [credentialInsert(db,id,credential,date)] : [db.prepare("INSERT INTO api_tokens(id,user_id,token_hash,created_at) VALUES(?,?,?,?)").bind(randomId(), id, await tokenHash(secret), date)])
   ]);
+  if (credential) return respond({user:{id,displayName:name,role:"manager",login:credential.login}},201);
   return respond({ user: { id, displayName: name, role: "manager" }, apiToken: secret, warning: "Ключ показується лише один раз" }, 201);
+}
+async function editProfile(db, request, actor, targetId) {
+  const self = actor.id === targetId;
+  if (!self) adminOnly(actor);
+  const data = await inputJSON(request);
+  const target = self ? actor : await db.prepare("SELECT id,display_name,role FROM users WHERE id=? AND role='manager'").bind(targetId).first();
+  if (!target) bad(404, "Менеджера не знайдено");
+  const name = typeof data.displayName === "string" ? data.displayName.trim() : "";
+  if (name.length < 2 || name.length > 100) bad(400, "Ім'я має містити від 2 до 100 символів");
+  const statements = [db.prepare("UPDATE users SET display_name=? WHERE id=?").bind(name,targetId)];
+  const old = await db.prepare("SELECT * FROM user_credentials WHERE user_id=?").bind(targetId).first();
+  let login = old?.login || null;
+  if (data.login !== undefined && data.login !== null && data.login !== "") {
+    const next = loginName(data.login);
+    if (!old) bad(400, "Спочатку налаштуйте пароль для цього профілю");
+    if (next !== login) {
+      if (self) {
+        await limitLogin(db, "profile:"+actor.id, 10);
+        if (typeof data.currentPassword !== "string" || !data.currentPassword || data.currentPassword.length > 128 ||
+          !constantTimeEqual(await derivePassword(data.currentPassword,old.salt,old.iterations),old.password_hash))
+          bad(403, "Для зміни логіна введіть поточний пароль");
+      }
+      const other = await db.prepare("SELECT user_id FROM user_credentials WHERE login=?").bind(next).first();
+      if (other && other.user_id !== targetId) bad(409, "Логін уже зайнято");
+      statements.push(db.prepare("UPDATE user_credentials SET login=?,updated_at=? WHERE user_id=?").bind(next,now(),targetId));
+      login = next;
+    }
+  }
+  try { await db.batch(statements); }
+  catch (error) {
+    if (/UNIQUE constraint failed: user_credentials.login/i.test(String(error))) bad(409, "Логін уже зайнято");
+    throw error;
+  }
+  return respond({user:{id:targetId,display_name:name,role:target.role,login}});
 }
 async function setUserActive(db, request, id) {
   const data = await inputJSON(request);
@@ -121,6 +238,7 @@ async function setUserActive(db, request, id) {
 async function rotateUserToken(db, id) {
   const target = await db.prepare("SELECT role FROM users WHERE id=? AND active=1").bind(id).first();
   if (!target || target.role !== "manager") bad(404, "Активного менеджера не знайдено");
+  if (await db.prepare("SELECT user_id FROM user_credentials WHERE user_id=?").bind(id).first()) bad(400, "Для цього користувача змініть пароль замість ключа");
   const token = randomToken(), date = now();
   await db.batch([
     db.prepare("UPDATE api_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL").bind(date, id),
@@ -131,7 +249,7 @@ async function rotateUserToken(db, id) {
 async function listObjects(db, user, url) {
   const after = url.searchParams.get("after") || "";
   if (after && !isId(after)) bad(400, "Некоректний курсор сторінки");
-  const sql = "SELECT o.* FROM objects o WHERE o.id>? AND " + objectVisibilitySql() + " ORDER BY o.id LIMIT 201";
+  const sql = "SELECT o.*,COALESCE(c.stage,'new') AS crm_stage,COALESCE(c.revision,0) AS crm_revision,(SELECT COUNT(*) FROM visits v WHERE v.object_id=o.id) AS visit_count,(SELECT MAX(v.visit_date) FROM visits v WHERE v.object_id=o.id) AS last_visit FROM objects o LEFT JOIN object_crm c ON c.object_id=o.id WHERE o.id>? AND " + objectVisibilitySql() + " ORDER BY o.id LIMIT 201";
   const { results = [] } = await db.prepare(sql).bind(after, user.role, user.id, user.id).all();
   const items = results.slice(0, 200);
   return respond({ objects: items, nextAfter: results.length > 200 ? items[items.length - 1].id : null });
@@ -251,6 +369,86 @@ async function listActivity(db, id) {
   const { results = [] } = await db.prepare("SELECT a.id,a.kind,a.actor_id,a.created_at,u.display_name AS actor_name FROM activity a JOIN users u ON u.id=a.actor_id WHERE a.object_id=? ORDER BY a.created_at DESC LIMIT 200").bind(id).all();
   return respond({ history: results });
 }
+
+const CRM_STAGES = new Set(["new","in_progress","follow_up","completed"]);
+function validDay(value) {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    !Number.isNaN(Date.parse(value+"T00:00:00Z")) &&
+    new Date(value+"T00:00:00Z").toISOString().slice(0,10) === value;
+}
+async function changeStage(db, request, user, id) {
+  await editingObject(db,user,id);
+  const data=await inputJSON(request);
+  if (!CRM_STAGES.has(data.stage)) bad(400,"Невідомий статус об'єкта");
+  if (!Number.isInteger(data.expectedRevision) || data.expectedRevision<0) bad(400,"Потрібна версія статусу");
+  const date=now();
+  let result;
+  if (data.expectedRevision===0) {
+    result=await db.prepare("INSERT INTO object_crm(object_id,stage,updated_by,updated_at) VALUES(?,?,?,?) ON CONFLICT(object_id) DO NOTHING").bind(id,data.stage,user.id,date).run();
+  } else {
+    result=await db.prepare("UPDATE object_crm SET stage=?,revision=revision+1,updated_by=?,updated_at=? WHERE object_id=? AND revision=?").bind(data.stage,user.id,date,id,data.expectedRevision).run();
+  }
+  if (!result.meta.changes) bad(409,"Статус змінився. Оновіть об'єкт перед повторною спробою.");
+  await audit(db,id,user.id,"crm_stage_changed");
+  return respond({objectId:id,stage:data.stage,revision:data.expectedRevision+1});
+}
+async function dashboard(db,user) {
+  const visible=objectVisibilitySql();
+  const params=[user.role,user.id,user.id];
+  const totals=await db.prepare("SELECT COUNT(*) AS objects,COALESCE(SUM(CASE WHEN o.lat IS NOT NULL AND o.lon IS NOT NULL THEN 1 ELSE 0 END),0) AS gps_points,COALESCE(SUM(CASE WHEN EXISTS(SELECT 1 FROM visits v WHERE v.object_id=o.id) THEN 1 ELSE 0 END),0) AS visited_objects,COALESCE(SUM((SELECT COUNT(*) FROM visits v WHERE v.object_id=o.id)),0) AS visits,COALESCE(SUM(CASE WHEN o.status='pending' THEN 1 ELSE 0 END),0) AS pending FROM objects o WHERE "+visible).bind(...params).first();
+  const stages=await db.prepare("SELECT COALESCE(c.stage,'new') AS stage,COUNT(*) AS count FROM objects o LEFT JOIN object_crm c ON c.object_id=o.id WHERE "+visible+" GROUP BY COALESCE(c.stage,'new')").bind(...params).all();
+  const managers=await db.prepare("SELECT u.id,u.display_name,u.active,COUNT(DISTINCT CASE WHEN o.lat IS NOT NULL AND o.lon IS NOT NULL THEN o.id END) AS points,COUNT(DISTINCT o.id) AS objects FROM users u LEFT JOIN object_access a ON a.user_id=u.id LEFT JOIN objects o ON o.id=a.object_id WHERE u.role='manager' AND (?='admin' OR u.id=?) GROUP BY u.id,u.display_name,u.active ORDER BY u.display_name").bind(user.role,user.id).all();
+  return respond({totals:totals||{},stages:stages.results||[],managers:managers.results||[]});
+}
+async function listPlans(db,user,url) {
+  const month=url.searchParams.get("month")||"";
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) bad(400,"Вкажіть місяць у форматі YYYY-MM");
+  const after=url.searchParams.get("after")||"";
+  if (after && !isId(after)) bad(400,"Некоректний курсор");
+  const sql="SELECT p.*,o.title AS object_title,u.display_name AS manager_name FROM planned_visits p JOIN objects o ON o.id=p.object_id JOIN users u ON u.id=p.manager_id WHERE p.planned_date LIKE ? AND p.id>? AND (?='admin' OR p.manager_id=?) AND "+objectVisibilitySql()+" ORDER BY p.id LIMIT 201";
+  const {results=[]}=await db.prepare(sql).bind(month+"-%",after,user.role,user.id,user.role,user.id,user.id).all();
+  const items=results.slice(0,200);
+  return respond({plans:items,nextAfter:results.length>200?items[items.length-1].id:null});
+}
+async function validatePlanManager(db,user,objectId,managerId) {
+  if (user.role!=="admin" && managerId!==user.id) bad(403,"Можна планувати лише власні виїзди");
+  if (managerId===user.id) return;
+  const allowed=await db.prepare("SELECT u.id FROM users u JOIN object_access a ON a.user_id=u.id WHERE u.id=? AND u.active=1 AND u.role='manager' AND a.object_id=?").bind(managerId,objectId).first();
+  if(!allowed) bad(400,"Спочатку призначте цього менеджера на об'єкт");
+}
+async function createPlan(db,request,user,id) {
+  await editingObject(db,user,id);
+  const data=await inputJSON(request);
+  const day=data.plannedDate;
+  if(!validDay(day)) bad(400,"Некоректна дата запланованого виїзду");
+  const managerId=data.managerId?requiredId(data.managerId):user.id;
+  await validatePlanManager(db,user,id,managerId);
+  const planId=randomId(),date=now();
+  await db.batch([
+    db.prepare("INSERT INTO planned_visits(id,object_id,manager_id,planned_date,note,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)").bind(planId,id,managerId,day,str(data.note,2000),user.id,date,date),
+    db.prepare("INSERT INTO activity(id,object_id,actor_id,kind,created_at) VALUES(?,?,?,'visit_planned',?)").bind(randomId(),id,user.id,date)
+  ]);
+  return respond({planId,revision:1},201);
+}
+async function editPlan(db,request,user,id) {
+  const plan=await db.prepare("SELECT * FROM planned_visits WHERE id=?").bind(id).first();
+  if(!plan) bad(404,"Запланований виїзд не знайдено");
+  if(user.role!=="admin" && plan.manager_id!==user.id) bad(404,"Запланований виїзд не знайдено");
+  await editingObject(db,user,plan.object_id);
+  const data=await inputJSON(request);
+  if(!Number.isInteger(data.expectedRevision) || data.expectedRevision<1) bad(400,"Потрібна версія плану");
+  const day=data.plannedDate===undefined?plan.planned_date:data.plannedDate;
+  if(!validDay(day)) bad(400,"Некоректна дата виїзду");
+  const status=data.status===undefined?plan.status:data.status;
+  if(!["planned","done","cancelled"].includes(status)) bad(400,"Невідомий стан виїзду");
+  const managerId=data.managerId===undefined?plan.manager_id:requiredId(data.managerId);
+  if(managerId!==plan.manager_id) await validatePlanManager(db,user,plan.object_id,managerId);
+  const result=await db.prepare("UPDATE planned_visits SET manager_id=?,planned_date=?,note=?,status=?,revision=revision+1,updated_at=? WHERE id=? AND revision=?").bind(managerId,day,data.note===undefined?plan.note:str(data.note,2000),status,now(),id,data.expectedRevision).run();
+  if(!result.meta.changes) bad(409,"План уже змінено. Оновіть календар.");
+  await audit(db,plan.object_id,user.id,"visit_plan_updated");
+  return respond({planId:id,revision:data.expectedRevision+1,status});
+}
+
 async function route(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.split("/").filter(Boolean);
@@ -261,8 +459,16 @@ async function route(request, env) {
   const origin = request.headers.get("origin");
   if (origin && origin !== env.ROUNDUP_UI_ORIGIN) bad(403, "Недозволене джерело запиту");
   if (method === "POST" && url.pathname === "/v1/setup") return bootstrap(request, env);
+  if (method === "POST" && url.pathname === "/v1/login") return passwordLogin(request,env.DB);
   const db = env.DB, user = await auth(request, db);
+  if (method === "POST" && url.pathname === "/v1/me/password") return changeCredential(db,request,user,user.id);
+  if (method === "POST" && url.pathname === "/v1/logout") {
+    const token = request.headers.get("authorization").slice(7);
+    await db.prepare("UPDATE api_tokens SET revoked_at=? WHERE token_hash=? AND id IN (SELECT token_id FROM password_sessions)").bind(now(),await tokenHash(token)).run();
+    return respond({ok:true});
+  }
   if (method === "GET" && url.pathname === "/v1/me") return respond({ user });
+  if (method === "PATCH" && url.pathname === "/v1/me") return editProfile(db,request,user,user.id);
   if (path.join("/") === "v1/users") {
     adminOnly(user);
     if (method === "GET") return listUsers(db);
@@ -272,8 +478,13 @@ async function route(request, env) {
     adminOnly(user);
     const id = requiredId(path[2]);
     if (path.length === 3 && method === "PATCH") return setUserActive(db, request, id);
+    if (path[3] === "profile" && path.length === 4 && method === "PATCH") return editProfile(db,request,user,id);
+    if (path[3] === "password" && path.length === 4 && method === "POST") return changeCredential(db,request,user,id);
     if (path[3] === "rotate-token" && path.length === 4 && method === "POST") return rotateUserToken(db, id);
   }
+  if (method === "GET" && url.pathname === "/v1/dashboard") return dashboard(db,user);
+  if (method === "GET" && url.pathname === "/v1/plans") return listPlans(db,user,url);
+  if (method === "PATCH" && path.length === 3 && path[0] === "v1" && path[1] === "plans") return editPlan(db,request,user,requiredId(path[2]));
   if (path.join("/") === "v1/objects") {
     if (method === "GET") return listObjects(db, user, url);
     if (method === "POST") return createObject(db, request, user);
@@ -284,6 +495,8 @@ async function route(request, env) {
       if (method === "GET") return respond({ object: await visibleObject(db, user, id) });
       if (method === "PATCH") return patchObject(db, request, user, id);
     }
+    if (path.length === 4 && path[3] === "stage" && method === "PATCH") return changeStage(db,request,user,id);
+    if (path.length === 4 && path[3] === "plans" && method === "POST") return createPlan(db,request,user,id);
     if (path.length === 4 && path[3] === "assignments") {
       if (method === "PUT") { adminOnly(user); return setAssignments(db, request, user, id); }
       if (method === "GET") { await visibleObject(db, user, id); return getAssignments(db, id); }

@@ -27,8 +27,11 @@ internal sealed class LauncherForm : Form
     private ReleaseInfo? latest;
     private bool busy;
 
-    internal LauncherForm()
+    private readonly LaunchSession session;
+
+    internal LauncherForm(LaunchSession session)
     {
+        this.session = session;
         Text = "RoundUp — запуск і оновлення";
         ClientSize = new Size(612, 504);
         FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -321,14 +324,24 @@ internal sealed class LauncherForm : Form
             await CheckAsync();
             return;
         }
+        if (Process.GetProcessesByName("RoundUp").Any())
+        {
+            MessageBox.Show("Спочатку закрийте відкрите вікно RoundUp, щоб запустити нову сесію.", "RoundUp — запуск", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         try
         {
-            Process.Start(new ProcessStartInfo
+            var start = new ProcessStartInfo
             {
                 FileName = AppPaths.AppExe,
                 WorkingDirectory = AppPaths.AppDirectory,
-                UseShellExecute = true
-            });
+                UseShellExecute = false
+            };
+            start.Environment.Remove("ROUNDUP_SESSION_TOKEN");
+            start.Environment.Remove("ROUNDUP_LOCAL_ONLY");
+            if (session.Token is not null) start.Environment["ROUNDUP_SESSION_TOKEN"] = session.Token;
+            else start.Environment["ROUNDUP_LOCAL_ONLY"] = "1";
+            Process.Start(start);
             LauncherLog.Write("app-start-success");
             Close();
         }

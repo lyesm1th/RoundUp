@@ -78,3 +78,45 @@ CREATE TABLE IF NOT EXISTS activity (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_activity_object ON activity(object_id, created_at DESC);
+
+-- Password credentials and expiring sessions, additive migration.
+CREATE TABLE IF NOT EXISTS user_credentials (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  login TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  salt TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  iterations INTEGER NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS password_sessions (
+  token_id TEXT PRIMARY KEY REFERENCES api_tokens(id) ON DELETE CASCADE,
+  expires_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS login_limits (
+  key TEXT PRIMARY KEY,
+  bucket INTEGER NOT NULL,
+  attempts INTEGER NOT NULL
+);
+
+-- CRM business stage is separate from assignment/access status.
+CREATE TABLE IF NOT EXISTS object_crm (
+  object_id TEXT PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
+  stage TEXT NOT NULL CHECK(stage IN ('new','in_progress','follow_up','completed')),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
+  updated_by TEXT NOT NULL REFERENCES users(id),
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS planned_visits (
+  id TEXT PRIMARY KEY,
+  object_id TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
+  manager_id TEXT NOT NULL REFERENCES users(id),
+  planned_date TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'planned' CHECK(status IN ('planned','done','cancelled')),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_planned_visits_date ON planned_visits(planned_date,manager_id,status);
+CREATE INDEX IF NOT EXISTS idx_planned_visits_object ON planned_visits(object_id,planned_date);

@@ -9,7 +9,7 @@
   const state = {
     user: null, objects: [], users: [], selected: null, visits: [], messages: [],
     assignments: [], opened: false, polling: false, notificationAfter: new Date().toISOString(),
-    notificationAfterId: "", notifyCount: 0
+    notificationAfterId: "", notifyCount: 0, routeIds: [], calendarMonth: "", calendarDay: "", filterText: "", stageFilter: ""
   };
   const pending = new Map();
   let serial = 0;
@@ -36,6 +36,9 @@
     return { wrapper, input };
   };
   const safeText = value => String(value ?? "");
+  const stages = {new:"Новий",in_progress:"У роботі",follow_up:"Повторний виїзд",completed:"Завершений"};
+  const planLabels = {planned:"Заплановано",done:"Виконано",cancelled:"Скасовано"};
+  const stageName = obj => stages[obj.crm_stage || "new"] || "Новий";
   const formDate = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
   const alertLine = el("div", "ru-cloud-alert");
   function notice(text, error = false) {
@@ -62,7 +65,7 @@
     pending.delete(answer.requestId);
     clearTimeout(waiter.timer);
     if (answer.ok) waiter.resolve(answer.data);
-    else waiter.reject(new Error(answer.error || "Сервер недоступний"));
+    else { const error = new Error(answer.error || "Сервер недоступний"); error.status=answer.status; waiter.reject(error); }
   });
   const api = (method, path, body) => request("api", { method, path, body });
 
@@ -86,6 +89,7 @@
   document.addEventListener("keydown", e => { if (e.key === "Escape" && state.opened) closePanel(); });
 
   function heading(subtitle = "") {
+    panel.classList.toggle("ru-cloud-wide",["Дашборд команди","Календар виїздів"].includes(subtitle));
     const top = el("div", "ru-cloud-top");
     const title = el("div", "");
     title.append(el("span", "ru-cloud-eyebrow", "ROUNDUP · СПІЛЬНА РОБОТА"));
@@ -104,37 +108,59 @@
     panel.replaceChildren();
     heading("Вхід до робочої бази");
     panel.append(el("p", "ru-cloud-muted", "Локальні ZIP, фото й маршрути залишаються на комп'ютері. Підключення до спільної бази — окремий режим."));
-    if (expired) notice("Ключ доступу відкликаний. Отримайте новий у керівника.", true);
-    const key = field("Персональний ключ доступу", "ru_...", "password");
-    panel.append(key.wrapper);
+    if (expired) notice("Сесія закінчилася. Увійдіть повторно.", true);
+    const username = field("Логін", "manager01");
+    const password = field("Пароль", "Ваш пароль", "password");
+    username.input.autocomplete = "username"; password.input.autocomplete = "current-password";
+    const remember = el("label","ru-cloud-check");
+    const rememberCheck = el("input"); rememberCheck.type="checkbox";
+    remember.append(rememberCheck,el("span","","Запам’ятати вхід на цьому ПК"));
+    panel.append(username.wrapper, password.wrapper,remember);
     const login = btn("Увійти", () => busy(login, async () => {
-      const result = await request("login", { token: key.input.value.trim() });
+      const result = await request("login", { login: username.input.value.trim(), password: password.input.value, remember:rememberCheck.checked });
       state.user = result.user;
-      key.input.value = "";
+      password.input.value = "";
       await loadObjects();
       renderSignedIn();
     }), "is-primary");
     panel.append(login);
+    password.input.addEventListener("keydown", e => { if(e.key === "Enter" && !login.disabled) login.click(); });
+    const migration = el("details", "ru-cloud-setup");
+    migration.append(el("summary", "", "Перехід зі старого ключа доступу"));
+    const key = field("Старий ключ", "ru_...", "password");
+    const migrate = btn("Увійти зі старим ключем", () => busy(migrate, async () => {
+      state.user = (await request("login", {token:key.input.value.trim()})).user;
+      key.input.value = ""; await loadObjects(); showChangePassword();
+    }));
+    migration.append(key.wrapper,migrate); panel.append(migration);
     const details = el("details", "ru-cloud-setup");
     details.append(el("summary", "", "Перший запуск: створити керівника"));
     const name = field("Ім'я керівника", "Керівник");
     const setupSecret = field("Початковий секрет RoundUp", "Секрет із налаштувань GitHub", "password");
-    details.append(name.wrapper, setupSecret.wrapper);
+    const ownerLogin = field("Логін керівника", "director");
+    const ownerPassword = field("Пароль керівника", "Мінімум 12 символів", "password");
+    details.append(name.wrapper, ownerLogin.wrapper, ownerPassword.wrapper, setupSecret.wrapper);
     const create = btn("Створити профіль керівника", () => busy(create, async () => {
       const response = await request("setup", {
         displayName: name.input.value.trim() || "Керівник",
+        login: ownerLogin.input.value.trim(), password: ownerPassword.input.value,
         setupSecret: setupSecret.input.value.trim()
       });
-      setupSecret.input.value = "";
+      setupSecret.input.value = ""; ownerPassword.input.value = "";
       state.user = response.user;
       await loadObjects();
       renderSignedIn();
-      notice("Профіль керівника створений. Ключ збережений у захищеному сховищі цього користувача Windows.");
+      notice("Профіль керівника створений. Надалі використовуйте логін і пароль.");
     }));
     details.append(create);
     panel.append(details);
   }
   async function loadObjects() {
+    const actorId=state.user?.id;
+    if(!actorId) return;
+    const current=(await api("GET","/v1/me")).user;
+    if(state.user?.id!==actorId) return;
+    state.user=current;
     let after = "", combined = [];
     for (let page = 0; page < 10; page++) {
       const data = await api("GET", "/v1/objects" + (after ? "?after=" + encodeURIComponent(after) : ""));
@@ -142,10 +168,12 @@
       if (!data.nextAfter) break;
       after = data.nextAfter;
     }
+    if(state.user?.id!==actorId) return;
     state.objects = combined;
     if (state.user?.role === "admin") {
       const result = await api("GET", "/v1/users");
-      state.users = (result.users || []).filter(u => u.role === "manager" && !!u.active);
+      if(state.user?.id!==actorId) return;
+      state.users = (result.users || []).filter(u => u.role === "manager");
     } else state.users = [];
     syncPins();
   }
@@ -159,7 +187,7 @@
     row.append(btn("Вийти", () => busy(row.lastElementChild, async () => {
       await request("logout");
       state.user = null;
-      state.objects = [];
+      state.objects = []; state.users=[]; state.routeIds=[];
       state.selected = null;
       syncPins();
       renderSignedOut();
@@ -169,28 +197,37 @@
     controls.append(btn("↻ Оновити", () => busy(controls.firstElementChild, async () => {
       await loadObjects(); renderSignedIn(); notice("Дані синхронізовано.");
     })));
+    controls.append(btn("Дашборд", showDashboard),btn("Календар", showCalendar),btn("Маршрут",showRoute));
     controls.append(btn("+ Об'єкт", () => showCreateObject(), "is-primary"));
     const upload = btn("↑ Локальні точки", () => busy(upload, publishLocalPoints));
     controls.append(upload);
-    const copyKey = btn("🔑 Мій ключ", () => busy(copyKey, async () => {
-      await request("copyToken");
-      notice("Ключ доступу скопійовано. Збережіть його у менеджері паролів; можна ввійти з іншого ПК.");
-    }));
-    controls.append(copyKey);
-    if (state.user?.role === "admin") controls.append(btn("+ Менеджер", showCreateManager));
+    controls.append(btn("Мій профіль", () => showEditProfile(state.user,true)));
+    controls.append(btn("Змінити пароль", showChangePassword));
+    if (state.user?.role === "admin") controls.append(btn("Менеджери", showManagers));
     panel.append(controls);
     const stats = el("div", "ru-cloud-summary", state.objects.length + " об'єктів доступно" +
       (state.user?.role === "admin" ? " · " + state.objects.filter(o => o.status === "pending").length + " очікують призначення" : ""));
     panel.append(stats);
-    if (!state.objects.length) panel.append(el("p", "ru-cloud-muted", "Спільна база порожня. Додайте об’єкт або опублікуйте локальні GPS-точки кнопкою вище."));
-    for (const obj of state.objects) {
-      const card = btn((obj.status === "pending" ? "○ " : "● ") + safeText(obj.title) +
-        (obj.status === "pending" ? " · без призначення" : ""), () => {
-          state.selected = obj.id;
-          renderSignedIn();
-        }, "ru-cloud-item");
-      panel.append(card);
+    const filters=el("div","ru-cloud-actions");
+    const search=field("Пошук об'єкта","Назва"); search.input.value=state.filterText;
+    const stageSelect=el("select"); stageSelect.setAttribute("aria-label","Фільтр за статусом");
+    stageSelect.append(new Option("Усі статуси",""));
+    for(const [value,label] of Object.entries(stages)) stageSelect.append(new Option(label,value));
+    stageSelect.value=state.stageFilter; filters.append(search.wrapper,stageSelect); panel.append(filters);
+    const list=el("div","ru-cloud-object-list"); panel.append(list);
+    function paintList(){
+      list.replaceChildren();
+      const items=state.objects.filter(o=>(!state.stageFilter||(o.crm_stage||"new")===state.stageFilter)&&safeText(o.title).toLowerCase().includes(state.filterText.toLowerCase()));
+      if(!items.length) list.append(el("p","ru-cloud-muted","Немає об'єктів за обраними умовами."));
+      for(const obj of items){
+        const card=btn("",()=>{state.selected=obj.id;renderSignedIn();},"ru-cloud-item");
+        const title=el("span","ru-cloud-item-name",obj.title);
+        const meta=el("small","",stageName(obj)+" · "+Number(obj.visit_count||0)+" виїзд(ів)"+(obj.status==="pending"?" · без призначення":""));
+        card.append(title,meta);list.append(card);
+      }
     }
+    search.input.addEventListener("input",()=>{state.filterText=search.input.value;paintList();});
+    stageSelect.addEventListener("change",()=>{state.stageFilter=stageSelect.value;paintList();});paintList();
     panel.append(el("p", "ru-cloud-footnote", "Локальні точки публікуються тільки після підтвердження. Фото, ZIP та маршрути поки залишаються на комп’ютері."));
   }
 
@@ -272,6 +309,171 @@
       (records.length > attempted + already ? " · повторіть, щоб продовжити" : ""));
   }
 
+
+  async function showDashboard() {
+    state.selected=null; panel.replaceChildren(); heading("Дашборд команди");
+    panel.append(btn("← До об'єктів",renderSignedIn));
+    const body=el("div"); panel.append(body); body.append(el("p","ru-cloud-muted","Завантаження..."));
+    try {
+      const d=await api("GET","/v1/dashboard");
+      if(!panel.contains(body)) return;
+      body.replaceChildren();
+      const grid=el("div","ru-cloud-kpis");
+      for(const [label,key] of [["Усі об'єкти","objects"],["GPS-точки","gps_points"],["Відвідані об'єкти","visited_objects"],["Фактичні виїзди","visits"],["Очікують призначення","pending"]]){
+        const tile=el("div","ru-cloud-kpi");
+        tile.append(el("small","",label),el("strong","",String(d.totals?.[key]||0)));grid.append(tile);
+      }
+      body.append(grid,el("h4","","Статуси об'єктів"));
+      const total=Number(d.totals?.objects||0);
+      for(const [key,label] of Object.entries(stages)){
+        const count=Number((d.stages||[]).find(x=>x.stage===key)?.count||0);
+        const row=el("div","ru-cloud-metric");
+        row.append(el("span","",label),el("strong","",String(count)));
+        const track=el("div","ru-cloud-track"),fill=el("div","ru-cloud-fill stage-"+key);
+        fill.style.width=(total?100*count/total:0)+"%";track.append(fill);body.append(row,track);
+      }
+      body.append(el("h4","","Призначені точки менеджерів"));
+      for(const m of d.managers||[]){
+        const row=el("div","ru-cloud-metric");row.append(el("span","",m.display_name+(m.active?"":" · заблоковано")),el("strong","",m.points+" GPS / "+m.objects+" об'єктів"));body.append(row);
+      }
+      body.append(el("p","ru-cloud-muted","Показники спільної бази. Об'єкт з кількома відповідальними рахується один раз у загальній кількості та у кожного призначеного менеджера."));
+      body.append(btn("Оновити",showDashboard));
+    } catch(error){notice(error.message,true);body.replaceChildren();}
+  }
+  async function readPlans(month) {
+    let after="",plans=[];
+    for(;;){
+      const r=await api("GET","/v1/plans?month="+encodeURIComponent(month)+(after?"&after="+encodeURIComponent(after):""));
+      plans.push(...(r.plans||[]));
+      if(!r.nextAfter||r.nextAfter===after) break;
+      after=r.nextAfter;
+    }
+    return plans.sort((a,b)=>a.planned_date.localeCompare(b.planned_date)||a.object_title.localeCompare(b.object_title));
+  }
+  async function showCalendar() {
+    state.selected=null; panel.replaceChildren(); heading("Календар виїздів");
+    const month=field("Місяць","","month");
+    month.input.value=state.calendarMonth||formDate().slice(0,7);
+    const controls=el("div","ru-cloud-actions");
+    controls.append(btn("← До об'єктів",renderSignedIn),btn("+ Запланувати",()=>showPlanEditor(null,state.calendarDay||formDate()),"is-primary"));
+    panel.append(controls,month.wrapper);
+    const body=el("div");panel.append(body);
+    async function draw(){
+      const chosen=month.input.value;if(!chosen)return;
+      state.calendarMonth=chosen;
+      body.replaceChildren(el("p","ru-cloud-muted","Завантаження календаря..."));
+      try{
+        const plans=await readPlans(chosen);
+        if(!panel.contains(body)||month.input.value!==chosen)return;
+        body.replaceChildren();
+        const [year,m]=chosen.split("-").map(Number);
+        const first=(new Date(year,m-1,1).getDay()+6)%7;
+        const days=new Date(year,m,0).getDate();
+        const calendar=el("div","ru-cloud-calendar");
+        for(const weekday of ["Пн","Вт","Ср","Чт","Пт","Сб","Нд"])calendar.append(el("span","ru-cloud-weekday",weekday));
+        for(let n=0;n<first;n++)calendar.append(el("span"));
+        const details=el("div");
+        function renderDay(){
+          details.replaceChildren();
+          const day=state.calendarDay;
+          const subset=day?plans.filter(p=>p.planned_date===day):plans;
+          details.append(el("h4","",day?day:"Виїзди за місяць"));
+          if(day)details.append(btn("Усі дні",()=>{state.calendarDay="";renderDay();}));
+          if(!subset.length)details.append(el("p","ru-cloud-muted","На цей період виїздів немає."));
+          for(const p of subset){
+            const item=el("div","ru-cloud-visit");
+            const overdue=p.status==="planned"&&p.planned_date<formDate();
+            item.append(el("strong","",p.planned_date+" · "+p.object_title),
+              el("p",overdue?"ru-cloud-overdue":"",p.manager_name+" · "+(overdue?"Прострочено":planLabels[p.status]||p.status)+(p.note?"\n"+p.note:"")));
+            const row=el("div","ru-cloud-actions");
+            row.append(btn("Картка об'єкта",()=>{state.selected=p.object_id;renderSignedIn();}));
+            if(p.status==="planned"){
+              row.append(btn("Редагувати",()=>showPlanEditor(p.object_id,p.planned_date,p)));
+              for(const [status,label] of [["done","Виконано"],["cancelled","Скасувати"]]){
+                const action=btn(label,()=>busy(action,async()=>{
+                  if(status==="cancelled"&&!window.confirm("Скасувати запланований виїзд?"))return;
+                  await api("PATCH","/v1/plans/"+p.id,{status,expectedRevision:p.revision});
+                  await draw();
+                }));
+                row.append(action);
+              }
+            }
+            item.append(row);details.append(item);
+          }
+        }
+        if(!state.calendarDay.startsWith(chosen+"-"))state.calendarDay="";
+        for(let d=1;d<=days;d++){
+          const date=chosen+"-"+String(d).padStart(2,"0");
+          const active=plans.filter(p=>p.planned_date===date&&p.status==="planned").length;
+          const cell=btn("",()=>{state.calendarDay=date;for(const x of calendar.querySelectorAll(".is-selected"))x.classList.remove("is-selected");cell.classList.add("is-selected");renderDay();},"ru-cloud-day");
+          cell.append(el("strong","",String(d)));if(active)cell.append(el("small","",active+" виїзд."));
+          if(date===state.calendarDay)cell.classList.add("is-selected");calendar.append(cell);
+        }
+        body.append(calendar,details);renderDay();
+      }catch(error){if(panel.contains(body)){notice(error.message,true);body.replaceChildren();}}
+    }
+    month.input.addEventListener("change",()=>{state.calendarDay="";void draw();});await draw();
+  }
+  async function showPlanEditor(objectId,date,plan=null) {
+    panel.replaceChildren();heading(plan?"Редагувати виїзд":"Запланувати виїзд");
+    const object=el("select"); object.setAttribute("aria-label","Об'єкт");object.append(new Option("Оберіть об'єкт",""));
+    for(const o of state.objects)object.append(new Option(o.title,o.id));
+    object.value=objectId||""; if(plan)object.disabled=true;
+    const day=field("Дата виїзду","","date");day.input.value=date||formDate();
+    const manager=el("select");manager.setAttribute("aria-label","Відповідальний");
+    const note=el("textarea");note.placeholder="Мета виїзду / коментар";note.value=plan?.note||"";
+    panel.append(el("h4","","Об'єкт"),object,day.wrapper,el("h4","","Відповідальний"),manager,note);
+    const save=btn(plan?"Зберегти":"Запланувати",()=>busy(save,async()=>{
+      if(!object.value||!manager.value)throw new Error("Оберіть об'єкт і відповідального");
+      const payload={plannedDate:day.input.value,managerId:manager.value,note:note.value};
+      if(plan)await api("PATCH","/v1/plans/"+plan.id,{...payload,expectedRevision:plan.revision});
+      else await api("POST","/v1/objects/"+object.value+"/plans",payload);
+      state.calendarMonth=day.input.value.slice(0,7);state.calendarDay=day.input.value;
+      await showCalendar();notice("План виїзду збережено.");
+    }),"is-primary");
+    panel.append(save,btn("← До календаря",showCalendar));
+    let generation=0;
+    async function fillManagers(){
+      const g=++generation;
+      manager.replaceChildren(new Option(state.user?.display_name||"Я",state.user?.id||""));
+      save.disabled=true;
+      try{
+        if(state.user?.role==="admin"&&object.value){
+          const response=await api("GET","/v1/objects/"+object.value+"/assignments");
+          if(g!==generation||!panel.contains(manager))return;
+          for(const u of response.assignments||[])manager.append(new Option(u.display_name,u.id));
+        }
+        if(plan&&Array.from(manager.options).some(o=>o.value===plan.manager_id))manager.value=plan.manager_id;
+      }catch(error){notice(error.message,true);}
+      finally{if(g===generation)save.disabled=false;}
+    }
+    object.addEventListener("change",fillManagers);await fillManagers();
+  }
+  function showRoute() {
+    state.selected=null;panel.replaceChildren();heading("Маршрут об'їзду");
+    const items=state.routeIds.map(id=>state.objects.find(o=>o.id===id)).filter(o=>o&&o.lat!=null&&o.lon!=null);
+    panel.append(btn("← До об'єктів",renderSignedIn),el("p","ru-cloud-muted","Shift + клік по фіолетових спільних мітках — додати або прибрати точку. Порядок маршруту відповідає порядку вибору."));
+    items.forEach((o,i)=>{
+      const row=el("div","ru-cloud-metric");row.append(el("span","",(i+1)+". "+o.title),btn("×",()=>{state.routeIds=state.routeIds.filter(id=>id!==o.id);syncPins();showRoute();}));panel.append(row);
+    });
+    if(!items.length)panel.append(el("p","ru-cloud-muted","Виберіть точки на карті."));
+    const coords=o=>Number(o.lat).toFixed(6)+","+Number(o.lon).toFixed(6);
+    if(items.length===1){
+      const a=el("a","ru-cloud-btn is-primary","Відкрити точку в Google Maps");
+      a.href="https://www.google.com/maps/search/?api=1&query="+encodeURIComponent(coords(items[0]));a.target="_blank";a.rel="noopener noreferrer";panel.append(a);
+    }
+    // Google Maps URL supports a limited number of intermediate waypoints on mobile.
+    for(let i=0;i<items.length-1;i+=4){
+      const chunk=items.slice(i,i+5);
+      const params=new URLSearchParams({api:"1",origin:coords(chunk[0]),destination:coords(chunk.at(-1)),travelmode:"driving"});
+      if(chunk.length>2)params.set("waypoints",chunk.slice(1,-1).map(coords).join("|"));
+      const a=el("a","ru-cloud-btn is-primary",items.length>5?"Google Maps · частина "+(Math.floor(i/4)+1):"Прокласти маршрут у Google Maps");
+      a.href="https://www.google.com/maps/dir/?"+params.toString();a.target="_blank";a.rel="noopener noreferrer";panel.append(a);
+    }
+    if(items.length>5)panel.append(el("p","ru-cloud-muted","Довгий маршрут розділено на частини зі спільною кінцевою/початковою точкою."));
+    panel.append(btn("Очистити маршрут",()=>{state.routeIds=[];syncPins();showRoute();}),btn("Повернутися до карти",closePanel));
+  }
+
   function showCreateObject() {
     panel.replaceChildren();
     heading("Новий спільний об'єкт");
@@ -293,36 +495,82 @@
     }), "is-primary");
     actions.append(create); panel.append(actions);
   }
-  function showOneTimeToken(token, userName) {
-    const dialog = el("div", "ru-cloud-token-dialog");
-    dialog.append(el("strong", "", "Новий менеджер: " + userName));
-    dialog.append(el("p", "", "Ключ видається один раз. Передайте його менеджеру приватним способом."));
-    const value = el("textarea");
-    value.value = token; value.readOnly = true; value.rows = 4;
-    dialog.append(value);
-    dialog.append(btn("Копіювати ключ", () => {
-      value.select();
-      if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(token).catch(() => document.execCommand("copy"));
-      else document.execCommand("copy");
-    }));
-    dialog.append(btn("Закрити", () => { dialog.remove(); renderSignedIn(); }));
-    panel.append(dialog);
+  function showEditProfile(u,self) {
+    panel.replaceChildren(); heading(self ? "Мій профіль" : "Редагувати менеджера");
+    const name = field("Ім'я", "Ім'я у спільній базі"); name.input.value = u.display_name || "";
+    name.input.maxLength = 100;
+    panel.append(name.wrapper);
+    const login = field("Логін", "Логін для входу");
+    login.input.value = u.login || ""; login.input.maxLength = 80;
+    const current = field("Поточний пароль (тільки для зміни логіна)","","password");
+    if (u.login) {
+      panel.append(login.wrapper);
+      if (self) panel.append(current.wrapper);
+    } else panel.append(el("p","ru-cloud-muted","Щоб редагувати логін, спочатку налаштуйте пароль."));
+    const save = btn("Зберегти зміни",()=>busy(save,async()=>{
+      const payload = {displayName:name.input.value.trim()};
+      if (u.login) {
+        payload.login=login.input.value.trim();
+        if (!payload.login) throw new Error("Вкажіть логін");
+        if (self) payload.currentPassword=current.input.value;
+      }
+      const result = await api("PATCH",self ? "/v1/me" : "/v1/users/"+u.id+"/profile",payload);
+      current.input.value="";
+      if (self) state.user=result.user;
+      await loadObjects();
+      if (self) renderSignedIn(); else showManagers();
+      notice("Профіль збережено.");
+    }),"is-primary");
+    panel.append(save,btn("← Назад",self ? renderSignedIn : showManagers));
+  }
+  function showChangePassword() {
+    panel.replaceChildren(); heading("Змінити пароль");
+    const login = field("Логін (для переходу зі старого ключа)", "director");
+    const current = field("Поточний пароль (якщо вже є)", "", "password");
+    const password = field("Новий пароль", "Мінімум 12 символів", "password");
+    panel.append(login.wrapper,current.wrapper,password.wrapper);
+    const save = btn("Зберегти пароль", () => busy(save, async () => {
+      const result = await api("POST","/v1/me/password",{login:login.input.value.trim(),currentPassword:current.input.value,password:password.input.value});
+      password.input.value = ""; current.input.value = "";
+      await request("logout"); state.user=null; state.objects=[]; state.selected=null; syncPins();
+      renderSignedOut(); notice("Пароль збережено. Увійдіть з логіном " + result.login);
+    }),"is-primary");
+    panel.append(save,btn("← Назад",renderSignedIn));
+  }
+  function showManagers() {
+    panel.replaceChildren(); heading("Менеджери команди");
+    panel.append(btn("← Назад",renderSignedIn),btn("+ Менеджер",showCreateManager,"is-primary"));
+    for (const u of state.users) {
+      const group = el("div","ru-cloud-detail");
+      group.append(el("strong","",u.display_name + " · " + (u.login || "старий ключ") + (u.active ? "" : " · заблоковано")));
+      const toggle = btn(u.active ? "Заблокувати" : "Розблокувати", () => busy(toggle,async () => {
+        await api("PATCH","/v1/users/"+u.id,{active:!u.active}); await loadObjects(); showManagers();
+      }));
+      group.append(btn("Редагувати",()=>showEditProfile(u,false)),toggle,btn("Встановити новий пароль",()=>showManagerPassword(u))); panel.append(group);
+    }
+  }
+  function showManagerPassword(u) {
+    panel.replaceChildren(); heading("Пароль: " + u.display_name);
+    const login = field("Логін", "manager01"); login.input.value = u.login || ""; login.input.readOnly=!!u.login;
+    const password = field("Новий пароль", "Мінімум 12 символів","password");
+    panel.append(login.wrapper,password.wrapper);
+    const save=btn("Зберегти",()=>busy(save,async()=>{
+      await api("POST","/v1/users/"+u.id+"/password",{login:login.input.value.trim(),password:password.input.value});
+      password.input.value=""; await loadObjects(); showManagers(); notice("Пароль змінено. Попередні сесії відкликано.");
+    }),"is-primary");
+    panel.append(save,btn("← Назад",showManagers));
   }
   function showCreateManager() {
-    panel.replaceChildren();
-    heading("Новий менеджер");
-    const name = field("Ім'я менеджера", "Наприклад, Олег Львів");
-    panel.append(name.wrapper);
-    const actions = el("div", "ru-cloud-actions");
-    actions.append(btn("← Назад", renderSignedIn));
-    const create = btn("Створити ключ", () => busy(create, async () => {
-      const response = await api("POST", "/v1/users", { displayName: name.input.value.trim(), role: "manager" });
-      state.users.push({ id: response.user.id, display_name: response.user.displayName, role: "manager", active: 1 });
-      panel.replaceChildren();
-      heading("Ключ менеджера");
-      showOneTimeToken(response.apiToken, response.user.displayName);
-    }), "is-primary");
-    actions.append(create); panel.append(actions);
+    panel.replaceChildren(); heading("Новий менеджер");
+    const name = field("Ім'я менеджера","Наприклад, Олег Львів");
+    const login = field("Логін","manager01");
+    const password = field("Пароль","Мінімум 12 символів","password");
+    panel.append(name.wrapper,login.wrapper,password.wrapper);
+    const create = btn("Створити менеджера",()=>busy(create,async()=>{
+      await api("POST","/v1/users",{displayName:name.input.value.trim(),role:"manager",login:login.input.value.trim(),password:password.input.value});
+      password.input.value=""; await loadObjects(); showManagers(); notice("Менеджера створено. Передайте логін та пароль приватно.");
+    }),"is-primary");
+    panel.append(create,btn("← Назад",showManagers));
   }
   async function renderObjectDetails() {
     const id = state.selected;
@@ -334,6 +582,9 @@
     panel.append(el("p", "ru-cloud-muted", "Статус: " +
       (obj.status === "pending" ? "очікує призначення керівником" : "призначений") +
       (obj.lat != null ? " · " + Number(obj.lat).toFixed(5) + ", " + Number(obj.lon).toFixed(5) : "")));
+    const nav=el("div","ru-cloud-actions");
+    nav.append(btn("Запланувати виїзд",()=>showPlanEditor(id,formDate())),btn("Чат",()=>panel.querySelector(".ru-cloud-chat-anchor")?.scrollIntoView({behavior:"smooth"})));
+    panel.append(nav);
     const body = el("div", "ru-cloud-detail");
     panel.append(body);
     try {
@@ -351,11 +602,19 @@
   }
   function paintDetails(body, obj) {
     body.replaceChildren();
+    body.append(el("h4","","Статус роботи"));
+    const stage=el("select");stage.setAttribute("aria-label","Статус об’єкта");
+    for(const [value,label] of Object.entries(stages))stage.append(new Option(label,value));
+    stage.value=obj.crm_stage||"new";
+    const stageSave=btn("Зберегти статус",()=>busy(stageSave,async()=>{
+      await api("PATCH","/v1/objects/"+obj.id+"/stage",{stage:stage.value,expectedRevision:Number(obj.crm_revision||0)});
+      await loadObjects();renderSignedIn();notice("Статус збережено.");
+    }));body.append(stage,stageSave);
     body.append(el("h4", "", "Відповідальні"));
     if (state.user?.role === "admin") {
       const assigned = new Set(state.assignments.map(a => a.id));
       const checkboxes = [];
-      for (const manager of state.users) {
+      for (const manager of state.users.filter(u => !!u.active)) {
         const label = el("label", "ru-cloud-check");
         const check = el("input");
         check.type = "checkbox"; check.checked = assigned.has(manager.id);
@@ -384,27 +643,39 @@
     note.rows = 3; note.placeholder = "Коментар після виїзду або з офісу";
     const add = btn("+ Додати виїзд", () => busy(add, async () => {
       await api("POST", "/v1/objects/" + obj.id + "/visits", { visitDate: day.input.value, note: note.value });
-      renderSignedIn(); notice("Виїзд додано.");
+      await loadObjects(); renderSignedIn(); notice("Виїзд додано.");
     }));
     body.append(day.wrapper, note, add);
-    body.append(el("h4", "", "Чат по об'єкту"));
+    body.append(el("h4", "ru-cloud-chat-anchor", "Чат по об'єкту"));
+    body.append(btn("↻ Оновити повідомлення",()=>{renderSignedIn();}));
     const messages = el("div", "ru-cloud-messages");
-    for (const message of state.messages) {
-      const line = el("div", "ru-cloud-message");
-      line.append(el("strong", "", message.sender_name + " · " + new Date(message.created_at).toLocaleString("uk-UA")));
-      line.append(el("p", "", message.body));
-      messages.append(line);
-    }
-    if (!state.messages.length) messages.append(el("p", "ru-cloud-muted", "Поки немає повідомлень."));
-    body.append(messages);
+    messages.dataset.objectId=obj.id;
+    renderMessages(messages,state.messages);
+    body.append(messages); messages.scrollTop=messages.scrollHeight;
     const reply = el("textarea");
     reply.rows = 3; reply.placeholder = "Написати відповідальному менеджеру...";
     body.append(reply);
     const send = btn("Надіслати повідомлення", () => busy(send, async () => {
       await api("POST", "/v1/objects/" + obj.id + "/messages", { body: reply.value });
-      reply.value = ""; renderSignedIn(); notice("Повідомлення надіслано.");
+      reply.value = ""; await refreshChat(obj.id,messages); notice("Повідомлення надіслано.");
     }), "is-primary");
     body.append(send);
+  }
+  function renderMessages(messages,items) {
+    messages.replaceChildren();
+    for (const message of items) {
+      const line = el("div", "ru-cloud-message");
+      line.append(el("strong", "", message.sender_name + " · " + new Date(message.created_at).toLocaleString("uk-UA")));
+      line.append(el("p", "", message.body));
+      messages.append(line);
+    }
+    if (!items.length) messages.append(el("p", "ru-cloud-muted", "Поки немає повідомлень."));
+    messages.scrollTop=messages.scrollHeight;
+  }
+  async function refreshChat(id,messages){
+    const result=await api("GET","/v1/objects/"+id+"/messages");
+    if(!panel.contains(messages)||state.selected!==id)return;
+    state.messages=result.messages||[];renderMessages(messages,state.messages);
   }
   function openPanel() {
     if (!state.opened) {
@@ -424,15 +695,25 @@
   const mapCanvas = document.getElementById("mapCanvas");
   const pins = el("div", "ru-cloud-pins");
   mapCanvas?.append(pins);
+  const routeBar=el("div","ru-cloud-routebar");mapCanvas?.append(routeBar);
+  routeBar.addEventListener("pointerdown",e=>e.stopPropagation());
   function syncPins() {
     pins.replaceChildren();
+    state.routeIds=state.routeIds.filter(id=>state.objects.some(o=>o.id===id&&o.lat!=null&&o.lon!=null));
+    routeBar.replaceChildren();
+    if(state.routeIds.length){routeBar.append(el("span","","Обрано: "+state.routeIds.length),btn("Маршрут",()=>{if(!state.opened){state.opened=true;document.body.append(shade);}showRoute();}),btn("×",()=>{state.routeIds=[];syncPins();}));}
+    routeBar.hidden=!state.routeIds.length;
     for (const obj of state.objects) {
       if (obj.lat == null || obj.lon == null) continue;
-      const pin = btn("☁", () => {
-        state.selected = obj.id;
-        openPanel();
-      }, "ru-cloud-pin");
-      pin.title = obj.title + " · спільний об'єкт";
+      const selected=state.routeIds.indexOf(obj.id);
+      const pin = btn(selected>=0?String(selected+1):"☁", event => {
+        event.stopPropagation();
+        if(event.shiftKey){if(selected>=0)state.routeIds=state.routeIds.filter(id=>id!==obj.id);else state.routeIds.push(obj.id);syncPins();return;}
+        state.selected = obj.id; openPanel();
+      }, "ru-cloud-pin"+(selected>=0?" is-routed":""));
+      pin.addEventListener("pointerdown",e=>e.stopPropagation());
+      if(Number(obj.visit_count)>1)pin.append(el("span","ru-cloud-visit-badge",String(obj.visit_count)));
+      pin.title = obj.title + " · "+stageName(obj)+" · "+Number(obj.visit_count||0)+" виїзд(ів) · Shift+клік для маршруту";
       pin.dataset.lat = String(obj.lat);
       pin.dataset.lon = String(obj.lon);
       pins.append(pin);
@@ -442,6 +723,7 @@
   function positionPins() {
     if (!pins || !bridge.toScreen) return;
     pins.hidden = !!window.RoundUpProfiles?.isDrawing?.() || !!window.RoundUpCoverage?.isDrawing?.();
+    routeBar.hidden=pins.hidden||!state.routeIds.length;
     const width = mapCanvas?.clientWidth || 0;
     const height = mapCanvas?.clientHeight || 0;
     for (const pin of pins.children) {
@@ -461,7 +743,7 @@
       if (response.signedIn) {
         state.user = response.user;
         await loadObjects();
-      }
+      } else if(!response.localOnly) openPanel();
     }).catch(() => { /* an unavailable cloud never blocks original RoundUp startup */ });
   }
 
@@ -472,7 +754,10 @@
     if (!state.user || refreshingObjects) return;
     refreshingObjects = true;
     try { await loadObjects(); }
-    catch (_) { /* keep the last known map while offline */ }
+    catch (error) {
+      if(error.status===401||error.status===403){state.user=null;state.objects=[];state.users=[];state.selected=null;state.routeIds=[];syncPins();if(state.opened)renderSignedOut(true);}
+      /* retain the last known map during a network outage, not after explicit revocation */
+    }
     finally { refreshingObjects = false; }
   }, 60000);
 
@@ -490,6 +775,8 @@
         state.notifyCount += response.notifications.length;
         trigger.textContent = "☁ Спільне середовище (" + state.notifyCount + ")";
         notice("Нові повідомлення: " + response.notifications.length);
+        const chat=panel.querySelector(".ru-cloud-messages");
+        if(state.opened&&chat&&state.selected&&response.notifications.some(n=>n.object_id===state.selected)) await refreshChat(state.selected,chat);
       }
     } catch (_) { /* connection can be offline; local interpreter remains usable */ }
     finally { state.polling = false; }
