@@ -136,3 +136,12 @@ SELECT a.object_id,MIN(a.user_id),MIN(a.assigned_by),MAX(a.assigned_at)
 FROM object_access a JOIN users u ON u.id=a.user_id
 WHERE u.active=1 AND u.role='manager'
 GROUP BY a.object_id HAVING COUNT(*)=1;
+
+-- Durable identity of each automatic archive record, independent of its local project.
+CREATE TABLE IF NOT EXISTS import_receipts (
+  id TEXT PRIMARY KEY,
+  object_id TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
+  visit_id TEXT NOT NULL REFERENCES visits(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_import_receipts_object ON import_receipts(object_id);

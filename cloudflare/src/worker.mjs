@@ -249,8 +249,8 @@ async function rotateUserToken(db, id) {
 async function listObjects(db, user, url) {
   const after = url.searchParams.get("after") || "";
   if (after && !isId(after)) bad(400, "Некоректний курсор сторінки");
-  const sql = "SELECT o.*,COALESCE(c.stage,'new') AS crm_stage,COALESCE(c.revision,0) AS crm_revision,(SELECT COUNT(*) FROM visits v WHERE v.object_id=o.id) AS visit_count,(SELECT MAX(v.visit_date) FROM visits v WHERE v.object_id=o.id) AS last_visit,r.user_id AS responsible_id,ru.display_name AS responsible_name,ru.active AS responsible_active FROM objects o LEFT JOIN object_crm c ON c.object_id=o.id LEFT JOIN object_responsible r ON r.object_id=o.id LEFT JOIN users ru ON ru.id=r.user_id WHERE o.id>? AND " + objectVisibilitySql() + " ORDER BY o.id LIMIT 201";
-  const { results = [] } = await db.prepare(sql).bind(after, user.role, user.id, user.id).all();
+  const sql = "SELECT o.*,COALESCE(c.stage,'new') AS crm_stage,COALESCE(c.revision,0) AS crm_revision,(SELECT COUNT(*) FROM visits v WHERE v.object_id=o.id) AS visit_count,(SELECT MAX(v.visit_date) FROM visits v WHERE v.object_id=o.id) AS last_visit,r.user_id AS responsible_id,ru.display_name AS responsible_name,ru.active AS responsible_active,CASE WHEN ?='admin' THEN (SELECT group_concat(a.user_id) FROM object_access a WHERE a.object_id=o.id) ELSE NULL END AS assigned_ids FROM objects o LEFT JOIN object_crm c ON c.object_id=o.id LEFT JOIN object_responsible r ON r.object_id=o.id LEFT JOIN users ru ON ru.id=r.user_id WHERE o.id>? AND " + objectVisibilitySql() + " ORDER BY o.id LIMIT 201";
+  const { results = [] } = await db.prepare(sql).bind(user.role,after, user.role, user.id, user.id).all();
   const items = results.slice(0, 200);
   return respond({ objects: items, nextAfter: results.length > 200 ? items[items.length - 1].id : null });
 }
@@ -473,6 +473,76 @@ async function editPlan(db,request,user,id) {
   return respond({planId:id,revision:data.expectedRevision+1,status});
 }
 
+
+function importIds(value) {
+  if (!Array.isArray(value)||value.length>20||value.some(x=>!isId(x))) bad(400,"Некоректні ідентифікатори імпорту");
+  return [...new Set(value)];
+}
+function meters(a,b,c,d) {
+  const rad=Math.PI/180, p=(c-a)*rad, q=(d-b)*rad;
+  const x=Math.sin(p/2)**2+Math.cos(a*rad)*Math.cos(c*rad)*Math.sin(q/2)**2;
+  return 12742000*Math.asin(Math.min(1,Math.sqrt(Math.max(0,x))));
+}
+const normalizedTitle=value=>String(value||"").trim().replace(/\s+/g," ").toLowerCase();
+async function importVisit(db,request,user) {
+  const data=await inputJSON(request), id=requiredId(data.id), proposed=requiredId(data.objectId);
+  const title=str(data.title,160), projectId=str(data.projectId||"default",100), day=data.visitDate;
+  if(title.length<2||!/^[\w.:/-]{1,100}$/.test(projectId)||!validDay(day)) bad(400,"Некоректні дані виїзду");
+  const {lat,lon}=coordinates(data);
+  if(lat===null)bad(400,"Потрібні GPS-координати");
+  const objectIds=importIds(data.objectAliases||[]),visitIds=[...new Set([id,...importIds(data.visitAliases||[])])];
+  const receipt=await db.prepare("SELECT object_id,visit_id FROM import_receipts WHERE id=?").bind(id).first();
+  if(receipt){
+    await visibleObject(db,user,receipt.object_id);
+    return respond({objectId:receipt.object_id,visitId:receipt.visit_id,alreadyExists:true});
+  }
+  const oldVisits=await db.prepare("SELECT id,object_id FROM visits WHERE id IN ("+visitIds.map(()=>"?").join(",")+")").bind(...visitIds).all();
+  const existingVisits=oldVisits.results||[];
+  if(existingVisits.length){
+    const ids=new Set(existingVisits.map(v=>v.object_id));
+    if(ids.size!==1)bad(409,"Потрібно вручну перевірити повторний виїзд");
+    const old=existingVisits[0];
+    await visibleObject(db,user,old.object_id);
+    await db.prepare("INSERT OR IGNORE INTO import_receipts(id,object_id,visit_id,created_at) VALUES(?,?,?,?)").bind(id,old.object_id,old.id,now()).run();
+    return respond({objectId:old.object_id,visitId:old.id,alreadyExists:true});
+  }
+  const candidates=[...new Set([proposed,...objectIds])];
+  const exact=await db.prepare("SELECT o.id FROM objects o WHERE o.id IN ("+candidates.map(()=>"?").join(",")+") AND "+objectVisibilitySql()).bind(...candidates,user.role,user.id,user.id).all();
+  let objectId=null;
+  if((exact.results||[]).length>1)bad(409,"Кілька відповідних об’єктів; потрібна ручна перевірка");
+  if(exact.results?.length===1)objectId=exact.results[0].id;
+  if(!objectId){
+    // Only visible objects; match a unique same-name site within the established 12m radius.
+    const pad=12/111000, lonPad=Math.min(180,pad/Math.max(.001,Math.cos(lat*Math.PI/180)));
+    const nearby=await db.prepare("SELECT o.id,o.title,o.lat,o.lon FROM objects o WHERE o.lat BETWEEN ? AND ? AND o.lon BETWEEN ? AND ? AND "+objectVisibilitySql()+" LIMIT 201").bind(lat-pad,lat+pad,lon-lonPad,lon+lonPad,user.role,user.id,user.id).all();
+    if((nearby.results||[]).length>200)bad(409,"Забагато сусідніх точок для автоматичного зіставлення");
+    const matches=(nearby.results||[]).filter(o=>normalizedTitle(o.title)===normalizedTitle(title)&&meters(lat,lon,o.lat,o.lon)<=12);
+    if(matches.length>1)bad(409,"Кілька однакових об’єктів поруч; потрібна ручна перевірка");
+    if(matches.length===1)objectId=matches[0].id;
+  }
+  const date=now(),statements=[],created=!objectId;
+  if(created){
+    objectId=proposed;
+    statements.push(db.prepare("INSERT INTO objects(id,project_id,title,lat,lon,status,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)").bind(objectId,projectId,title,lat,lon,user.role==="manager"?"assigned":"pending",user.id,date,date));
+    if(user.role==="manager"){
+      statements.push(db.prepare("INSERT INTO object_access(object_id,user_id,can_edit,assigned_by,assigned_at) VALUES(?,?,1,?,?)").bind(objectId,user.id,user.id,date));
+      statements.push(db.prepare("INSERT INTO object_responsible(object_id,user_id,assigned_by,updated_at) VALUES(?,?,?,?)").bind(objectId,user.id,user.id,date));
+    }
+    statements.push(db.prepare("INSERT INTO activity(id,object_id,actor_id,kind,created_at) VALUES(?,?,?,'created',?)").bind(randomId(),objectId,user.id,date));
+  }else await editingObject(db,user,objectId);
+  statements.push(db.prepare("INSERT INTO visits(id,object_id,manager_id,visit_date,note,created_at) VALUES(?,?,?,?,?,?)").bind(id,objectId,user.id,day,str(data.note,4000),date));
+  statements.push(db.prepare("INSERT INTO import_receipts(id,object_id,visit_id,created_at) VALUES(?,?,?,?)").bind(id,objectId,id,date));
+  statements.push(db.prepare("INSERT INTO activity(id,object_id,actor_id,kind,created_at) VALUES(?,?,?,'visit_added',?)").bind(randomId(),objectId,user.id,date));
+  try{await db.batch(statements);}
+  catch(error){
+    // A concurrent retry can win. A receipt is safe to return only with current ACL.
+    const prior=await db.prepare("SELECT object_id,visit_id FROM import_receipts WHERE id=?").bind(id).first();
+    if(prior){await visibleObject(db,user,prior.object_id);return respond({objectId:prior.object_id,visitId:prior.visit_id,alreadyExists:true});}
+    throw error;
+  }
+  return respond({objectId,visitId:id,created},201);
+}
+
 async function route(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.split("/").filter(Boolean);
@@ -491,6 +561,7 @@ async function route(request, env) {
     await db.prepare("UPDATE api_tokens SET revoked_at=? WHERE token_hash=? AND id IN (SELECT token_id FROM password_sessions)").bind(now(),await tokenHash(token)).run();
     return respond({ok:true});
   }
+  if (method === "POST" && url.pathname === "/v1/import-visit") return importVisit(db,request,user);
   if (method === "GET" && url.pathname === "/v1/me") return respond({ user });
   if (method === "PATCH" && url.pathname === "/v1/me") return editProfile(db,request,user,user.id);
   if (path.join("/") === "v1/users") {

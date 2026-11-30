@@ -236,3 +236,17 @@ test("clearing responsibility does not revoke object access",async()=>{
   assert.equal(result.body.responsibleId,null);
   assert.ok(!db.calls.some(x=>x.sql?.startsWith("DELETE FROM object_access")));
 });
+
+test("automatic import atomically creates a manager-owned object and visit",async()=>{
+ const db=mockDb();
+ const r=await jsonResponse(makeRequest("/v1/import-visit","POST",{id:managerId,objectId:validId,title:"Test site",lat:49.84,lon:24.03,visitDate:"2026-11-30"},bearer),db);
+ assert.equal(r.status,201);assert.equal(r.body.objectId,validId);
+ assert.ok(db.calls.some(x=>x.sql?.startsWith("INSERT INTO object_responsible")&&x.args[1]===managerId));
+ assert.ok(db.calls.some(x=>x.sql?.startsWith("INSERT INTO import_receipts")));
+});
+test("automatic import refuses invalid GPS or alias payload",async()=>{
+ const db=mockDb();
+ const r=await jsonResponse(makeRequest("/v1/import-visit","POST",{id:managerId,objectId:validId,title:"Test site",lat:999,lon:24.03,visitDate:"2026-11-30"},bearer),db);
+ assert.equal(r.status,400);
+ assert.ok(!db.calls.some(x=>x.sql?.startsWith("INSERT INTO objects")));
+});
