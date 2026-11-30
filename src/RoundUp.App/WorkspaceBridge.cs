@@ -162,6 +162,7 @@ internal sealed class WorkspaceBridge
                     if (IsToken(candidate))
                     {
                         var me = await ApiAsync("GET", "/v1/me", null, candidate, null);
+                        RoundUp.Launcher.StartupAuth.ForgetCredentials();
                         SaveToken(candidate);
                         _actorId = me.GetProperty("user").GetProperty("id").GetString();
                         return new { signedIn = true, user = me.GetProperty("user") };
@@ -169,6 +170,7 @@ internal sealed class WorkspaceBridge
                     var credentials = JsonSerializer.SerializeToElement(new { login = GetString(root, "login"), password = GetString(root, "password") });
                     var result = await ApiAsync("POST", "/v1/login", credentials, null, null);
                     var remember = root.TryGetProperty("remember", out var opt) && opt.ValueKind == JsonValueKind.True;
+                    RoundUp.Launcher.StartupAuth.SaveCredentials(GetString(root,"login").Trim(),GetString(root,"password"),remember);
                     SaveToken(result.GetProperty("apiToken").GetString() ?? "", remember);
                     _actorId = result.GetProperty("user").GetProperty("id").GetString();
                     return new { signedIn = true, user = result.GetProperty("user") };
@@ -183,6 +185,7 @@ internal sealed class WorkspaceBridge
                     var result = await ApiAsync("POST", "/v1/setup", body, null, secret);
                     var token = result.GetProperty("apiToken").GetString();
                     if (token is null) throw new WorkspaceError(503, "Сервер не повернув ключ керівника.");
+                    RoundUp.Launcher.StartupAuth.ForgetCredentials();
                     SaveToken(token);
                     _actorId = result.GetProperty("userId").GetString();
                     // Do not post raw admin token to WebView or write it to logs.
@@ -200,7 +203,7 @@ internal sealed class WorkspaceBridge
                     try { await ApiAsync("POST", "/v1/logout", null, _token, null); }
                     catch (WorkspaceError) { /* local logout is still available offline */ }
                 }
-                try { if (File.Exists(_tokenFile)) File.Delete(_tokenFile); }
+                try { if (File.Exists(_tokenFile)) File.Delete(_tokenFile); RoundUp.Launcher.StartupAuth.ForgetCredentials(); }
                 catch (IOException) { throw new WorkspaceError(500, "Не вдалося видалити локальний ключ."); }
                 catch (UnauthorizedAccessException) { throw new WorkspaceError(500, "Немає доступу до локального ключа."); }
                 _token = null; _actorId = null; _localOnly = false;
@@ -264,6 +267,8 @@ internal sealed class WorkspaceBridge
                     return await CachedPhotoAsync(path, visitId, photoId, session, actor, force);
                 }
                 var result = await ApiAsync(method, path, payload, session, null);
+                if ((method=="POST" && path=="/v1/me/password") || (method=="PATCH" && path=="/v1/me"))
+                    RoundUp.Launcher.StartupAuth.ForgetCredentials();
                 if (method == "GET" && actor is not null && _actorId == actor && _token == session &&
                     System.Text.RegularExpressions.Regex.IsMatch(path, @"^/v1/objects/[0-9a-fA-F-]{36}/visits$") &&
                     result.TryGetProperty("visits", out var visits) && visits.ValueKind == JsonValueKind.Array)
