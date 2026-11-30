@@ -120,10 +120,16 @@ internal sealed class WorkspaceBridge
             case "login":
                 {
                     var candidate = GetString(root, "token");
-                    if (!IsToken(candidate)) throw new WorkspaceError(400, "Вставте персональний ключ RoundUp.");
-                    var me = await ApiAsync("GET", "/v1/me", null, candidate, null);
-                    SaveToken(candidate);
-                    return new { signedIn = true, user = me.GetProperty("user") };
+                    if (IsToken(candidate))
+                    {
+                        var me = await ApiAsync("GET", "/v1/me", null, candidate, null);
+                        SaveToken(candidate);
+                        return new { signedIn = true, user = me.GetProperty("user") };
+                    }
+                    var credentials = JsonSerializer.SerializeToElement(new { login = GetString(root, "login"), password = GetString(root, "password") });
+                    var result = await ApiAsync("POST", "/v1/login", credentials, null, null);
+                    SaveToken(result.GetProperty("apiToken").GetString() ?? "");
+                    return new { signedIn = true, user = result.GetProperty("user") };
                 }
 
             case "setup":
@@ -131,7 +137,7 @@ internal sealed class WorkspaceBridge
                     var secret = GetString(root, "setupSecret");
                     var displayName = GetString(root, "displayName");
                     if (secret.Length < 32) throw new WorkspaceError(400, "Потрібен секрет початкового налаштування.");
-                    var body = JsonSerializer.SerializeToElement(new { displayName });
+                    var body = JsonSerializer.SerializeToElement(new { displayName, login = GetString(root, "login"), password = GetString(root, "password") });
                     var result = await ApiAsync("POST", "/v1/setup", body, null, secret);
                     var token = result.GetProperty("apiToken").GetString();
                     if (token is null) throw new WorkspaceError(503, "Сервер не повернув ключ керівника.");
@@ -146,6 +152,11 @@ internal sealed class WorkspaceBridge
                 return new { copied = true };
 
             case "logout":
+                if (_token is not null)
+                {
+                    try { await ApiAsync("POST", "/v1/logout", null, _token, null); }
+                    catch (WorkspaceError) { /* local logout is still available offline */ }
+                }
                 try { if (File.Exists(_tokenFile)) File.Delete(_tokenFile); }
                 catch (IOException) { throw new WorkspaceError(500, "Не вдалося видалити локальний ключ."); }
                 catch (UnauthorizedAccessException) { throw new WorkspaceError(500, "Немає доступу до локального ключа."); }
@@ -161,7 +172,7 @@ internal sealed class WorkspaceBridge
                 if (!path.StartsWith("/v1/", StringComparison.Ordinal) ||
                     path.Contains("://", StringComparison.Ordinal) || path.Contains('\\') ||
                     path.StartsWith("//", StringComparison.Ordinal) ||
-                    path.StartsWith("/v1/setup", StringComparison.Ordinal))
+                    path.StartsWith("/v1/setup", StringComparison.Ordinal) || path.StartsWith("/v1/login", StringComparison.Ordinal))
                     throw new WorkspaceError(400, "Недозволений шлях API.");
                 JsonElement? payload = root.TryGetProperty("body", out var bodyElement) ? bodyElement : null;
                 return await ApiAsync(method, path, payload, _token, null);

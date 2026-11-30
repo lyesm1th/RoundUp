@@ -104,32 +104,46 @@
     panel.replaceChildren();
     heading("Вхід до робочої бази");
     panel.append(el("p", "ru-cloud-muted", "Локальні ZIP, фото й маршрути залишаються на комп'ютері. Підключення до спільної бази — окремий режим."));
-    if (expired) notice("Ключ доступу відкликаний. Отримайте новий у керівника.", true);
-    const key = field("Персональний ключ доступу", "ru_...", "password");
-    panel.append(key.wrapper);
+    if (expired) notice("Сесія закінчилася. Увійдіть повторно.", true);
+    const username = field("Логін", "manager01");
+    const password = field("Пароль", "Ваш пароль", "password");
+    username.input.autocomplete = "username"; password.input.autocomplete = "current-password";
+    panel.append(username.wrapper, password.wrapper);
     const login = btn("Увійти", () => busy(login, async () => {
-      const result = await request("login", { token: key.input.value.trim() });
+      const result = await request("login", { login: username.input.value.trim(), password: password.input.value });
       state.user = result.user;
-      key.input.value = "";
+      password.input.value = "";
       await loadObjects();
       renderSignedIn();
     }), "is-primary");
     panel.append(login);
+    password.input.addEventListener("keydown", e => { if(e.key === "Enter" && !login.disabled) login.click(); });
+    const migration = el("details", "ru-cloud-setup");
+    migration.append(el("summary", "", "Перехід зі старого ключа доступу"));
+    const key = field("Старий ключ", "ru_...", "password");
+    const migrate = btn("Увійти зі старим ключем", () => busy(migrate, async () => {
+      state.user = (await request("login", {token:key.input.value.trim()})).user;
+      key.input.value = ""; await loadObjects(); showChangePassword();
+    }));
+    migration.append(key.wrapper,migrate); panel.append(migration);
     const details = el("details", "ru-cloud-setup");
     details.append(el("summary", "", "Перший запуск: створити керівника"));
     const name = field("Ім'я керівника", "Керівник");
     const setupSecret = field("Початковий секрет RoundUp", "Секрет із налаштувань GitHub", "password");
-    details.append(name.wrapper, setupSecret.wrapper);
+    const ownerLogin = field("Логін керівника", "director");
+    const ownerPassword = field("Пароль керівника", "Мінімум 12 символів", "password");
+    details.append(name.wrapper, ownerLogin.wrapper, ownerPassword.wrapper, setupSecret.wrapper);
     const create = btn("Створити профіль керівника", () => busy(create, async () => {
       const response = await request("setup", {
         displayName: name.input.value.trim() || "Керівник",
+        login: ownerLogin.input.value.trim(), password: ownerPassword.input.value,
         setupSecret: setupSecret.input.value.trim()
       });
-      setupSecret.input.value = "";
+      setupSecret.input.value = ""; ownerPassword.input.value = "";
       state.user = response.user;
       await loadObjects();
       renderSignedIn();
-      notice("Профіль керівника створений. Ключ збережений у захищеному сховищі цього користувача Windows.");
+      notice("Профіль керівника створений. Надалі використовуйте логін і пароль.");
     }));
     details.append(create);
     panel.append(details);
@@ -145,7 +159,7 @@
     state.objects = combined;
     if (state.user?.role === "admin") {
       const result = await api("GET", "/v1/users");
-      state.users = (result.users || []).filter(u => u.role === "manager" && !!u.active);
+      state.users = (result.users || []).filter(u => u.role === "manager");
     } else state.users = [];
     syncPins();
   }
@@ -172,12 +186,8 @@
     controls.append(btn("+ Об'єкт", () => showCreateObject(), "is-primary"));
     const upload = btn("↑ Локальні точки", () => busy(upload, publishLocalPoints));
     controls.append(upload);
-    const copyKey = btn("🔑 Мій ключ", () => busy(copyKey, async () => {
-      await request("copyToken");
-      notice("Ключ доступу скопійовано. Збережіть його у менеджері паролів; можна ввійти з іншого ПК.");
-    }));
-    controls.append(copyKey);
-    if (state.user?.role === "admin") controls.append(btn("+ Менеджер", showCreateManager));
+    controls.append(btn("Змінити пароль", showChangePassword));
+    if (state.user?.role === "admin") controls.append(btn("Менеджери", showManagers));
     panel.append(controls);
     const stats = el("div", "ru-cloud-summary", state.objects.length + " об'єктів доступно" +
       (state.user?.role === "admin" ? " · " + state.objects.filter(o => o.status === "pending").length + " очікують призначення" : ""));
@@ -293,36 +303,54 @@
     }), "is-primary");
     actions.append(create); panel.append(actions);
   }
-  function showOneTimeToken(token, userName) {
-    const dialog = el("div", "ru-cloud-token-dialog");
-    dialog.append(el("strong", "", "Новий менеджер: " + userName));
-    dialog.append(el("p", "", "Ключ видається один раз. Передайте його менеджеру приватним способом."));
-    const value = el("textarea");
-    value.value = token; value.readOnly = true; value.rows = 4;
-    dialog.append(value);
-    dialog.append(btn("Копіювати ключ", () => {
-      value.select();
-      if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(token).catch(() => document.execCommand("copy"));
-      else document.execCommand("copy");
-    }));
-    dialog.append(btn("Закрити", () => { dialog.remove(); renderSignedIn(); }));
-    panel.append(dialog);
+  function showChangePassword() {
+    panel.replaceChildren(); heading("Змінити пароль");
+    const login = field("Логін (для переходу зі старого ключа)", "director");
+    const current = field("Поточний пароль (якщо вже є)", "", "password");
+    const password = field("Новий пароль", "Мінімум 12 символів", "password");
+    panel.append(login.wrapper,current.wrapper,password.wrapper);
+    const save = btn("Зберегти пароль", () => busy(save, async () => {
+      const result = await api("POST","/v1/me/password",{login:login.input.value.trim(),currentPassword:current.input.value,password:password.input.value});
+      password.input.value = ""; current.input.value = "";
+      await request("logout"); state.user=null; state.objects=[]; state.selected=null; syncPins();
+      renderSignedOut(); notice("Пароль збережено. Увійдіть з логіном " + result.login);
+    }),"is-primary");
+    panel.append(save,btn("← Назад",renderSignedIn));
+  }
+  function showManagers() {
+    panel.replaceChildren(); heading("Менеджери команди");
+    panel.append(btn("← Назад",renderSignedIn),btn("+ Менеджер",showCreateManager,"is-primary"));
+    for (const u of state.users) {
+      const group = el("div","ru-cloud-detail");
+      group.append(el("strong","",u.display_name + " · " + (u.login || "старий ключ") + (u.active ? "" : " · заблоковано")));
+      const toggle = btn(u.active ? "Заблокувати" : "Розблокувати", () => busy(toggle,async () => {
+        await api("PATCH","/v1/users/"+u.id,{active:!u.active}); await loadObjects(); showManagers();
+      }));
+      group.append(toggle,btn("Встановити новий пароль",()=>showManagerPassword(u))); panel.append(group);
+    }
+  }
+  function showManagerPassword(u) {
+    panel.replaceChildren(); heading("Пароль: " + u.display_name);
+    const login = field("Логін", "manager01"); login.input.value = u.login || ""; login.input.readOnly=!!u.login;
+    const password = field("Новий пароль", "Мінімум 12 символів","password");
+    panel.append(login.wrapper,password.wrapper);
+    const save=btn("Зберегти",()=>busy(save,async()=>{
+      await api("POST","/v1/users/"+u.id+"/password",{login:login.input.value.trim(),password:password.input.value});
+      password.input.value=""; await loadObjects(); showManagers(); notice("Пароль змінено. Попередні сесії відкликано.");
+    }),"is-primary");
+    panel.append(save,btn("← Назад",showManagers));
   }
   function showCreateManager() {
-    panel.replaceChildren();
-    heading("Новий менеджер");
-    const name = field("Ім'я менеджера", "Наприклад, Олег Львів");
-    panel.append(name.wrapper);
-    const actions = el("div", "ru-cloud-actions");
-    actions.append(btn("← Назад", renderSignedIn));
-    const create = btn("Створити ключ", () => busy(create, async () => {
-      const response = await api("POST", "/v1/users", { displayName: name.input.value.trim(), role: "manager" });
-      state.users.push({ id: response.user.id, display_name: response.user.displayName, role: "manager", active: 1 });
-      panel.replaceChildren();
-      heading("Ключ менеджера");
-      showOneTimeToken(response.apiToken, response.user.displayName);
-    }), "is-primary");
-    actions.append(create); panel.append(actions);
+    panel.replaceChildren(); heading("Новий менеджер");
+    const name = field("Ім'я менеджера","Наприклад, Олег Львів");
+    const login = field("Логін","manager01");
+    const password = field("Пароль","Мінімум 12 символів","password");
+    panel.append(name.wrapper,login.wrapper,password.wrapper);
+    const create = btn("Створити менеджера",()=>busy(create,async()=>{
+      await api("POST","/v1/users",{displayName:name.input.value.trim(),role:"manager",login:login.input.value.trim(),password:password.input.value});
+      password.input.value=""; await loadObjects(); showManagers(); notice("Менеджера створено. Передайте логін та пароль приватно.");
+    }),"is-primary");
+    panel.append(create,btn("← Назад",showManagers));
   }
   async function renderObjectDetails() {
     const id = state.selected;
@@ -355,7 +383,7 @@
     if (state.user?.role === "admin") {
       const assigned = new Set(state.assignments.map(a => a.id));
       const checkboxes = [];
-      for (const manager of state.users) {
+      for (const manager of state.users.filter(u => !!u.active)) {
         const label = el("label", "ru-cloud-check");
         const check = el("input");
         check.type = "checkbox"; check.checked = assigned.has(manager.id);

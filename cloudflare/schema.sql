@@ -78,3 +78,22 @@ CREATE TABLE IF NOT EXISTS activity (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_activity_object ON activity(object_id, created_at DESC);
+
+-- Password credentials and expiring sessions, additive migration.
+CREATE TABLE IF NOT EXISTS user_credentials (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  login TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  salt TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  iterations INTEGER NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS password_sessions (
+  token_id TEXT PRIMARY KEY REFERENCES api_tokens(id) ON DELETE CASCADE,
+  expires_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS login_limits (
+  key TEXT PRIMARY KEY,
+  bucket INTEGER NOT NULL,
+  attempts INTEGER NOT NULL
+);

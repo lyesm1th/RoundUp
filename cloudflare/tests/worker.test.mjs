@@ -133,3 +133,19 @@ test("manager cannot open another object's chat", async () => {
   const result = await jsonResponse(makeRequest("/v1/objects/" + validId + "/messages", "GET", undefined, bearer), db);
   assert.equal(result.status, 404);
 });
+
+test("password bootstrap creates credential and expiring session", async () => {
+  const db=mockDb();
+  const result=await jsonResponse(makeRequest("/v1/setup","POST",{displayName:"Director",login:"director",password:"test-password-123"},{ "x-roundup-setup-secret":secret }),db,{ROUNDUP_SETUP_SECRET:secret});
+  assert.equal(result.status,201);
+  const c=db.calls.find(x=>x.sql?.startsWith("INSERT INTO user_credentials"));
+  assert.ok(c);
+  assert.equal(c.args[1],"director");
+  assert.notEqual(c.args[3],"test-password-123");
+  assert.equal(c.args[3].length,64);
+  assert.ok(db.calls.some(x=>x.sql?.startsWith("INSERT INTO password_sessions")));
+});
+test("manager cannot reset another user's password",async()=>{
+  const result=await jsonResponse(makeRequest("/v1/users/"+validId+"/password","POST",{login:"director",password:"test-password-123"},bearer),mockDb());
+  assert.equal(result.status,403);
+});

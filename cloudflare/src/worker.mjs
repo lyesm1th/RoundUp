@@ -55,7 +55,7 @@ async function auth(request, db) {
   const match = /^Bearer (ru_[a-f0-9]{64})$/.exec(header);
   if (!match) bad(401, "Потрібна авторизація");
   const digest = await tokenHash(match[1]);
-  const user = await db.prepare("SELECT u.id,u.display_name,u.role FROM api_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.revoked_at IS NULL AND u.active=1").bind(digest).first();
+  const user = await db.prepare("SELECT u.id,u.display_name,u.role FROM api_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.revoked_at IS NULL AND u.active=1 AND NOT EXISTS (SELECT 1 FROM password_sessions p WHERE p.token_id=t.id AND p.expires_at<=?)").bind(digest,now()).first();
   if (!user) bad(401, "Недійсний або відкликаний ключ доступу");
   return user;
 }
@@ -80,23 +80,103 @@ async function editingObject(db, user, id) {
 async function audit(db, objectId, actorId, kind) {
   await db.prepare("INSERT INTO activity(id,object_id,actor_id,kind,created_at) VALUES(?,?,?,?,?)").bind(randomId(), objectId, actorId, kind, now()).run();
 }
+
+const PASSWORD_ITERATIONS = 100000;
+const SESSION_MS = 30 * DAY_MS;
+function loginName(value) {
+  const name = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (!/^[a-z0-9][a-z0-9._@-]{2,79}$/.test(name)) bad(400, "Логін: 3–80 латинських літер, цифр або . _ @ -");
+  return name;
+}
+function newPassword(value) {
+  if (typeof value !== "string" || value.length < 12 || value.length > 128)
+    bad(400, "Пароль має містити від 12 до 128 символів");
+  return value;
+}
+async function derivePassword(password, salt, iterations = PASSWORD_ITERATIONS) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bytes = Uint8Array.from(salt.match(/../g), x => parseInt(x, 16));
+  const result = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: bytes, iterations }, key, 256);
+  return hex(new Uint8Array(result));
+}
+async function makeCredential(data) {
+  const login = loginName(data.login), password = newPassword(data.password);
+  const salt = hex(crypto.getRandomValues(new Uint8Array(16)));
+  return { login, salt, hash: await derivePassword(password, salt) };
+}
+function credentialInsert(db, userId, c, date) {
+  return db.prepare("INSERT INTO user_credentials(user_id,login,salt,password_hash,iterations,updated_at) VALUES(?,?,?,?,?,?)")
+    .bind(userId,c.login,c.salt,c.hash,PASSWORD_ITERATIONS,date);
+}
+async function limitLogin(db, key, max) {
+  const bucket = Math.floor(Date.now() / 900000);
+  const row = await db.prepare("INSERT INTO login_limits(key,bucket,attempts) VALUES(?,?,1) ON CONFLICT(key) DO UPDATE SET attempts=CASE WHEN bucket=excluded.bucket THEN attempts+1 ELSE 1 END,bucket=excluded.bucket RETURNING attempts")
+    .bind(key,bucket).first();
+  if (!row || row.attempts > max) bad(429, "Забагато спроб входу. Повторіть пізніше.");
+}
+async function passwordLogin(request, db) {
+  const data = await inputJSON(request);
+  const login = loginName(data.login);
+  if (typeof data.password !== "string" || data.password.length > 128 || !data.password) bad(401, "Невірний логін або пароль");
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  await limitLogin(db, "ip:" + await tokenHash(ip), 100);
+  await limitLogin(db, "login:" + await tokenHash(login), 10);
+  const row = await db.prepare("SELECT c.*,u.display_name,u.role,u.active FROM user_credentials c JOIN users u ON u.id=c.user_id WHERE c.login=?").bind(login).first();
+  const digest = await derivePassword(data.password, row?.salt || "00000000000000000000000000000000", row?.iterations || PASSWORD_ITERATIONS);
+  if (!row || !constantTimeEqual(digest,row.password_hash) || !row.active) bad(401, "Невірний логін або пароль");
+  const token = randomToken(), id = randomId(), date = now();
+  await db.batch([
+    db.prepare("INSERT INTO api_tokens(id,user_id,token_hash,created_at) VALUES(?,?,?,?)").bind(id,row.user_id,await tokenHash(token),date),
+    db.prepare("INSERT INTO password_sessions(token_id,expires_at) VALUES(?,?)").bind(id,new Date(Date.now()+SESSION_MS).toISOString())
+  ]);
+  return respond({ apiToken: token, user: {id:row.user_id,display_name:row.display_name,role:row.role} });
+}
+async function changeCredential(db, request, actor, targetId) {
+  const data = await inputJSON(request);
+  const self = actor.id === targetId;
+  if (!self) adminOnly(actor);
+  const target = await db.prepare("SELECT id,role,active FROM users WHERE id=?").bind(targetId).first();
+  if (!target || (!self && target.role !== "manager")) bad(404, "Користувача не знайдено");
+  const old = await db.prepare("SELECT * FROM user_credentials WHERE user_id=?").bind(targetId).first();
+  if (self && old) {
+    await limitLogin(db, "change:" + actor.id, 10);
+    if (typeof data.currentPassword !== "string" || data.currentPassword.length > 128 ||
+      !constantTimeEqual(await derivePassword(data.currentPassword,old.salt,old.iterations),old.password_hash))
+      bad(403, "Невірний поточний пароль");
+  }
+  const c = await makeCredential({login: old?.login || data.login, password:data.password});
+  const other = await db.prepare("SELECT user_id FROM user_credentials WHERE login=?").bind(c.login).first();
+  if (other && other.user_id !== targetId) bad(409, "Логін уже зайнято");
+  const date = now();
+  const statements = [
+    db.prepare("INSERT INTO user_credentials(user_id,login,salt,password_hash,iterations,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET salt=excluded.salt,password_hash=excluded.password_hash,iterations=excluded.iterations,updated_at=excluded.updated_at")
+      .bind(targetId,c.login,c.salt,c.hash,PASSWORD_ITERATIONS,date),
+    db.prepare("UPDATE api_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL").bind(date,targetId)
+  ];
+  // Re-authentication required after a password change. Old keys are revoked.
+  await db.batch(statements);
+  return respond({ok:true,login:c.login});
+}
+
 async function bootstrap(request, env) {
   if (!env.ROUNDUP_SETUP_SECRET || env.ROUNDUP_SETUP_SECRET.length < 32) bad(503, "Налаштуйте ROUNDUP_SETUP_SECRET (мінімум 32 символи)");
   if (!constantTimeEqual(request.headers.get("x-roundup-setup-secret"), env.ROUNDUP_SETUP_SECRET)) bad(403, "Недійсний секрет ініціалізації");
   const data = await inputJSON(request);
-  const userId = randomId(), secret = randomToken(), date = now();
+  const credential = data.login !== undefined || data.password !== undefined ? await makeCredential(data) : null;
+  const userId = randomId(), secret = randomToken(), date = now(), tokenId = randomId();
   // setup_guard has one row at most; D1 batch rolls back everything if already bootstrapped.
   try {
     await env.DB.batch([
       env.DB.prepare("INSERT INTO setup_guard (id) VALUES (1)"),
       env.DB.prepare("INSERT INTO users(id,display_name,role,created_at) VALUES(?,?,'admin',?)").bind(userId, str(data.displayName, 100) || "Керівник", date),
-      env.DB.prepare("INSERT INTO api_tokens(id,user_id,token_hash,created_at) VALUES(?,?,?,?)").bind(randomId(), userId, await tokenHash(secret), date)
+      env.DB.prepare("INSERT INTO api_tokens(id,user_id,token_hash,created_at) VALUES(?,?,?,?)").bind(tokenId, userId, await tokenHash(secret), date),
+      ...(credential ? [credentialInsert(env.DB,userId,credential,date),env.DB.prepare("INSERT INTO password_sessions(token_id,expires_at) VALUES(?,?)").bind(tokenId,new Date(Date.now()+SESSION_MS).toISOString())] : [])
     ]);
   } catch (_) { bad(409, "Систему вже ініціалізовано"); }
   return respond({ userId, apiToken: secret, warning: "Збережіть ключ зараз: сервер більше його не покаже" }, 201);
 }
 async function listUsers(db) {
-  const { results } = await db.prepare("SELECT id,display_name,role,active,created_at FROM users ORDER BY created_at").all();
+  const { results } = await db.prepare("SELECT u.id,u.display_name,u.role,u.active,u.created_at,c.login FROM users u LEFT JOIN user_credentials c ON c.user_id=u.id ORDER BY u.created_at").all();
   return respond({ users: results || [] });
 }
 async function createUser(db, request, actor) {
@@ -104,11 +184,14 @@ async function createUser(db, request, actor) {
   const name = str(data.displayName, 100);
   if (name.length < 2) bad(400, "Вкажіть ім'я менеджера");
   if (data.role && data.role !== "manager") bad(400, "Керівник створює лише профілі менеджерів");
+  const credential = data.login !== undefined || data.password !== undefined ? await makeCredential(data) : null;
+  if (credential && await db.prepare("SELECT user_id FROM user_credentials WHERE login=?").bind(credential.login).first()) bad(409, "Логін уже зайнято");
   const id = randomId(), secret = randomToken(), date = now();
   await db.batch([
     db.prepare("INSERT INTO users(id,display_name,role,created_by,created_at) VALUES(?,?,'manager',?,?)").bind(id, name, actor.id, date),
-    db.prepare("INSERT INTO api_tokens(id,user_id,token_hash,created_at) VALUES(?,?,?,?)").bind(randomId(), id, await tokenHash(secret), date)
+    ...(credential ? [credentialInsert(db,id,credential,date)] : [db.prepare("INSERT INTO api_tokens(id,user_id,token_hash,created_at) VALUES(?,?,?,?)").bind(randomId(), id, await tokenHash(secret), date)])
   ]);
+  if (credential) return respond({user:{id,displayName:name,role:"manager",login:credential.login}},201);
   return respond({ user: { id, displayName: name, role: "manager" }, apiToken: secret, warning: "Ключ показується лише один раз" }, 201);
 }
 async function setUserActive(db, request, id) {
@@ -121,6 +204,7 @@ async function setUserActive(db, request, id) {
 async function rotateUserToken(db, id) {
   const target = await db.prepare("SELECT role FROM users WHERE id=? AND active=1").bind(id).first();
   if (!target || target.role !== "manager") bad(404, "Активного менеджера не знайдено");
+  if (await db.prepare("SELECT user_id FROM user_credentials WHERE user_id=?").bind(id).first()) bad(400, "Для цього користувача змініть пароль замість ключа");
   const token = randomToken(), date = now();
   await db.batch([
     db.prepare("UPDATE api_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL").bind(date, id),
@@ -261,7 +345,14 @@ async function route(request, env) {
   const origin = request.headers.get("origin");
   if (origin && origin !== env.ROUNDUP_UI_ORIGIN) bad(403, "Недозволене джерело запиту");
   if (method === "POST" && url.pathname === "/v1/setup") return bootstrap(request, env);
+  if (method === "POST" && url.pathname === "/v1/login") return passwordLogin(request,env.DB);
   const db = env.DB, user = await auth(request, db);
+  if (method === "POST" && url.pathname === "/v1/me/password") return changeCredential(db,request,user,user.id);
+  if (method === "POST" && url.pathname === "/v1/logout") {
+    const token = request.headers.get("authorization").slice(7);
+    await db.prepare("UPDATE api_tokens SET revoked_at=? WHERE token_hash=? AND id IN (SELECT token_id FROM password_sessions)").bind(now(),await tokenHash(token)).run();
+    return respond({ok:true});
+  }
   if (method === "GET" && url.pathname === "/v1/me") return respond({ user });
   if (path.join("/") === "v1/users") {
     adminOnly(user);
@@ -272,6 +363,7 @@ async function route(request, env) {
     adminOnly(user);
     const id = requiredId(path[2]);
     if (path.length === 3 && method === "PATCH") return setUserActive(db, request, id);
+    if (path[3] === "password" && path.length === 4 && method === "POST") return changeCredential(db,request,user,id);
     if (path[3] === "rotate-token" && path.length === 4 && method === "POST") return rotateUserToken(db, id);
   }
   if (path.join("/") === "v1/objects") {
