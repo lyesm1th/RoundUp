@@ -46,7 +46,14 @@ internal static class AppBootstrap
             {
                 // A 100+ MB self-contained exe must never delay the first window.
                 await System.Threading.Tasks.Task.Run(() =>
-                    File.Copy(current, AppPaths.LauncherExe, overwrite: true));
+                {
+                    var installed = LauncherSelfUpdate.FileVersion(AppPaths.LauncherExe);
+                    var source = LauncherSelfUpdate.FileVersion(current);
+                    if (File.Exists(AppPaths.LauncherExe) && installed >= source) return;
+                    var tmp = AppPaths.LauncherExe + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try { File.Copy(current, tmp); File.Move(tmp, AppPaths.LauncherExe, overwrite: true); }
+                    finally { if (File.Exists(tmp)) File.Delete(tmp); }
+                });
             }
             // Continuation runs on the WinForms UI thread (STA), as required by WScript.Shell.
             CreateDesktopShortcut();

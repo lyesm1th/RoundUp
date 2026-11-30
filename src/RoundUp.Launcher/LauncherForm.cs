@@ -30,11 +30,13 @@ internal sealed class LauncherForm : Form
     private bool busy;
 
     private readonly LaunchSession session;
+    private bool skipLauncherUpdate;
 
-    internal LauncherForm(LaunchSession session)
+    internal LauncherForm(LaunchSession session, bool skipLauncherUpdate = false)
     {
         this.session = session;
-        Text = "RoundUp — запуск і оновлення";
+        this.skipLauncherUpdate = skipLauncherUpdate;
+        Text = "RoundUp — запуск і оновлення · лаунчер " + LauncherSelfUpdate.CurrentVersion;
         ClientSize = new Size(612, 504);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
@@ -162,7 +164,7 @@ internal sealed class LauncherForm : Form
         Shown += async (_, _) =>
         {
             LauncherLog.Write("ui-shown");
-            _ = AppBootstrap.PrepareInstalledCopyAsync();
+            await AppBootstrap.PrepareInstalledCopyAsync();
             await CheckAsync();
         };
     }
@@ -271,6 +273,21 @@ internal sealed class LauncherForm : Form
         {
             latest = await ReleaseUpdater.CheckAsync();
             availableVersion.Text = latest.Tag;
+            if (!skipLauncherUpdate && LauncherSelfUpdate.IsNeeded(latest))
+            {
+                statusTitle.Text = "Оновлення лаунчера";
+                try
+                {
+                    await LauncherSelfUpdate.StageAndStartAsync(latest, message => statusDetail.Text = message);
+                    Close();
+                    return;
+                }
+                catch (Exception error)
+                {
+                    LauncherLog.Write("launcher-update-deferred: " + error);
+                    statusDetail.Text = "Лаунчер не оновлено; поточна версія доступна.";
+                }
+            }
             if (ReleaseUpdater.UpdateAvailable(ReleaseUpdater.InstalledVersion, latest.Tag))
             {
                 statusTitle.Text = ReleaseUpdater.InstalledVersion is null
@@ -304,11 +321,14 @@ internal sealed class LauncherForm : Form
         }
         finally
         {
+            if (!IsDisposed)
+            {
             SetBusy(false);
             installedVersion.Text = ReleaseUpdater.InstalledVersion ?? "Не встановлена";
             primary.Enabled = File.Exists(AppPaths.AppExe) ||
                 (latest is not null &&
                 ReleaseUpdater.UpdateAvailable(ReleaseUpdater.InstalledVersion, latest.Tag));
+            }
         }
     }
 

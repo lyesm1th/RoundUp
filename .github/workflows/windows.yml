@@ -168,7 +168,221 @@ jobs:
       - name: Compile and smoke-test launcher UI
         shell: pwsh
         run: |
-          dotnet publish src/RoundUp.Launcher/RoundUp.Launcher.csproj -c Release -r win-x64 -o dist/launcher
+          $launcherVersion=(Get-Content launcher-version.txt -Raw).Trim()
+          if ($launcherVersion -notmatch '^\d+\.\d+\.\d+
+          if ($LASTEXITCODE -ne 0) { throw "Launcher compilation failed" }
+          $p = Start-Process -FilePath (Resolve-Path dist/launcher/RoundUpLauncher.exe).Path -PassThru
+          $log = Join-Path $env:LOCALAPPDATA 'RoundUp/logs/launcher.log'
+          $shown = $false
+          try {
+            for($i=0;$i -lt 25;$i++){
+              Start-Sleep -Seconds 1
+              if((Test-Path $log) -and ((Get-Content $log -Raw) -match 'ui-shown')){$shown=$true;break}
+              if($p.HasExited){break}
+            }
+            if(!$shown){throw "Launcher UI did not open"}
+          } finally {
+            if(!$p.HasExited){Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue}
+          }
+      - name: Compile one-click installer and smoke-test directories
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) 'Inno Setup 6/ISCC.exe'
+          if (!(Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup unavailable" }
+          }
+          $version = (Get-Content release-version.txt -Raw).Trim()
+          & $iscc "/DAppVersion=$($version.TrimStart('v'))" 'installer/RoundUp.iss'
+          if ($LASTEXITCODE -ne 0) { throw "Inno installer failed" }
+          $setup = (Resolve-Path dist/setup/RoundUpSetup-win-x64.exe).Path
+          $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Silent installer exit code $($p.ExitCode)" }
+          $root = Join-Path $env:LOCALAPPDATA 'RoundUp'
+          foreach ($item in @('RoundUpLauncher.exe','app','projects','photos','imports','updates','backups/app','backups/projects','logs')) {
+            if (!(Test-Path (Join-Path $root $item))) { throw "Missing installer folder $item" }
+          }
+      - name: Archive tested RoundUp release and compute update integrity hash
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item dist/launcher/RoundUpLauncher.exe dist/app/RoundUpLauncher.next.exe
+          $version = (Get-Content release-version.txt -Raw).Trim()
+          Compress-Archive -Path dist/app/* -DestinationPath release/RoundUp-App-win-x64.zip -CompressionLevel Optimal
+          $hash=(Get-FileHash release/RoundUp-App-win-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          [ordered]@{
+            version=$version
+            archive='RoundUp-App-win-x64.zip'
+            executable='RoundUp.exe'
+            sha256=$hash
+            launcher='RoundUpLauncher.exe'
+            launcherVersion=(Get-Content launcher-version.txt -Raw).Trim()
+            launcherSha256=(Get-FileHash dist/launcher/RoundUpLauncher.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          } | ConvertTo-Json | Set-Content release/roundup-update.json -Encoding utf8
+          Copy-Item dist/launcher/RoundUpLauncher.exe release/RoundUpLauncher.exe
+          Copy-Item dist/setup/RoundUpSetup-win-x64.exe release/RoundUpSetup-win-x64.exe
+      - name: Upload Windows installer and program
+        uses: actions/upload-artifact@v4
+        with:
+          name: RoundUp-Installer-and-App-win-x64
+          path: release/
+          retention-days: 30
+          if-no-files-found: error
+  deploy-and-publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Ensure this is a new main release
+        id: release-plan
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main"
+          tag=$(cat release-version.txt | tr -d '\r\n')
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite"
+            exit 1
+          fi
+          previous=$(gh release view --json tagName --jq .tagName)
+          git fetch --depth=1 origin "refs/tags/$previous"
+          if git cat-file -e FETCH_HEAD:launcher-version.txt 2>/dev/null && ! git diff --quiet FETCH_HEAD "$GITHUB_SHA" -- src/RoundUp.Launcher scripts/build_icon.py assets/RoundUp-logo.svg; then
+            old=$(git show FETCH_HEAD:launcher-version.txt | tr -d '\r\n')
+            new=$(tr -d '\r\n' < launcher-version.txt)
+            python3 -c 'import sys; assert tuple(map(int,sys.argv[2].split("."))) > tuple(map(int,sys.argv[1].split("."))), "Increment launcher-version.txt when changing launcher code"' "$old" "$new"
+          fi
+          if git diff --quiet FETCH_HEAD "$GITHUB_SHA" -- cloudflare/; then echo "cloud=false" >> "$GITHUB_OUTPUT"; else echo "cloud=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Validate and migrate CRM API (additive)
+        if: steps.release-plan.outputs.cloud == 'true'
+        working-directory: cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          node --test tests/worker.test.mjs
+          python3 -c "import sqlite3; sqlite3.connect(':memory:').executescript(open('schema.sql',encoding='utf-8').read())"
+          npm install --no-audit --no-fund --no-package-lock
+          node prepare-deployment.mjs
+          npx wrangler d1 execute roundup-shared --remote --file=./schema.sql
+          npx wrangler deploy --keep-vars
+      - uses: actions/download-artifact@v4
+        with:
+          name: RoundUp-Installer-and-App-win-x64
+          path: release
+      - name: Publish verified Windows release through stable launcher
+        run: |
+          set -euo pipefail
+          tag=$(cat release-version.txt | tr -d '\r\n')
+          python3 - <<'PY'
+          import hashlib,json,pathlib
+          root=pathlib.Path('release')
+          m=json.loads((root/'roundup-update.json').read_text(encoding='utf-8-sig'))
+          assert m['version']==pathlib.Path('release-version.txt').read_text().strip()
+          with (root/m['archive']).open('rb') as f:
+              assert hashlib.file_digest(f,'sha256').hexdigest()==m['sha256'].lower()
+          assert m['launcher']=='RoundUpLauncher.exe'
+          assert m['launcherVersion']==pathlib.Path('launcher-version.txt').read_text().strip()
+          with (root/m['launcher']).open('rb') as f:
+              assert hashlib.file_digest(f,'sha256').hexdigest()==m['launcherSha256'].lower()
+          import zipfile
+          with zipfile.ZipFile(root/m['archive']) as z, z.open('RoundUpLauncher.next.exe') as f:
+              assert hashlib.file_digest(f,'sha256').hexdigest()==m['launcherSha256'].lower()
+          PY
+          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Самооновлення лаунчера" --notes "Лаунчер має незалежну версію, перевіряє її у спільному маніфесті GitHub, автоматично завантажує лише новий EXE, перевіряє SHA-256, безпечно замінює файл після завершення старого процесу та відновлює попередню копію при помилці. Версія відображається у заголовку. Дані і Cloudflare не змінено."
+          gh release edit "$tag" --draft=false --latest
+
+  ui-only:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[ui-only]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate UI-only changes and reuse verified native package
+        run: |
+          set -euo pipefail
+          node --check src/RoundUp.UI/roundup-cloud.js
+          version=$(tr -d '\r\n' < release-version.txt)
+          previous=$(gh release view --json tagName --jq .tagName)
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if gh release view "$version" >/dev/null 2>&1; then echo "Release already exists"; exit 1; fi
+          git fetch --depth=1 origin "refs/tags/$previous"
+          git diff --quiet FETCH_HEAD "$GITHUB_SHA" -- launcher-version.txt src installer legacy assets scripts ':!src/RoundUp.UI/roundup-cloud.js' ':!src/RoundUp.UI/roundup-cloud.css'
+          mkdir previous release
+          gh release download "$previous" -D previous -p RoundUp-App-win-x64.zip -p roundup-update.json -p RoundUpLauncher.exe -p RoundUpSetup-win-x64.exe
+          python3 - <<'PY'
+          import hashlib,json,pathlib,shutil,zipfile
+          src=pathlib.Path('previous')
+          out=pathlib.Path('release')
+          m=json.loads((src/'roundup-update.json').read_text(encoding='utf-8-sig'))
+          old=src/m['archive']
+          assert m['archive']=='RoundUp-App-win-x64.zip' and m['executable']=='RoundUp.exe'
+          with old.open('rb') as f:
+              assert hashlib.file_digest(f,'sha256').hexdigest()==m['sha256'].lower()
+          replacements={f'ui/{name}':pathlib.Path('src/RoundUp.UI')/name for name in ['roundup-cloud.js','roundup-cloud.css']}
+          seen=set()
+          with zipfile.ZipFile(old) as zin,zipfile.ZipFile(out/old.name,'w',compression=zipfile.ZIP_DEFLATED) as zout:
+              for entry in zin.infolist():
+                  key=entry.filename.replace(chr(92),'/')
+                  if key in replacements:
+                      assert key not in seen
+                      zout.writestr(entry,replacements[key].read_bytes());seen.add(key)
+                  else:
+                      with zin.open(entry) as source,zout.open(entry,'w') as target:
+                          shutil.copyfileobj(source,target)
+          assert seen==set(replacements),seen
+          with zipfile.ZipFile(out/old.name) as z:
+              assert z.testzip() is None
+          with (out/old.name).open('rb') as f:
+              m['sha256']=hashlib.file_digest(f,'sha256').hexdigest()
+          m['version']=pathlib.Path('release-version.txt').read_text().strip()
+          (out/'roundup-update.json').write_text(json.dumps(m,indent=2)+'\n',encoding='utf-8')
+          for name in ['RoundUpLauncher.exe','RoundUpSetup-win-x64.exe']:
+              shutil.copy2(src/name,out/name)
+          PY
+      - name: Publish UI-only update via stable launcher
+        run: |
+          set -euo pipefail
+          tag=$(tr -d '\r\n' < release-version.txt)
+          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Локальні фото в картці" --notes "Картка об’єкта автоматично показує фото відповідного локального виїзду без переходу в інше вікно. За відсутності локальних фото використовує захищене спільне сховище. Локальні примітки до фото відображаються під знімком. Сервер і наявні дані не змінено."
+          gh release edit "$tag" --draft=false --latest
+
+  field-economy:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[eco-release]')
+    needs: deploy-and-publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Publish optimized field app
+        working-directory: cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          node --check ../field/sync.js
+          node --check ../field/sw.js
+          npm install --no-audit --no-fund --no-package-lock
+          npx wrangler deploy --config field-worker.jsonc
+) { throw "Invalid launcher version" }
+          dotnet publish src/RoundUp.Launcher/RoundUp.Launcher.csproj -c Release -r win-x64 -o dist/launcher "/p:Version=$launcherVersion"
           if ($LASTEXITCODE -ne 0) { throw "Launcher compilation failed" }
           $p = Start-Process -FilePath (Resolve-Path dist/launcher/RoundUpLauncher.exe).Path -PassThru
           $log = Join-Path $env:LOCALAPPDATA 'RoundUp/logs/launcher.log'

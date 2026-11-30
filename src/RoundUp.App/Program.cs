@@ -88,6 +88,14 @@ internal static class Program
             var bundled = Path.Combine(running, "RoundUpLauncher.next.exe");
             var target = Path.Combine(Data, "RoundUpLauncher.exe");
             if (!File.Exists(bundled)) return;
+            static Version LauncherVersion(string file)
+            {
+                if (!File.Exists(file)) return new Version(0,0,0,0);
+                var v=FileVersionInfo.GetVersionInfo(file);
+                return new Version(Math.Max(0,v.FileMajorPart),Math.Max(0,v.FileMinorPart),Math.Max(0,v.FileBuildPart),Math.Max(0,v.FilePrivatePart));
+            }
+            // Never let an older bundled launcher overwrite a self-updated launcher.
+            if (File.Exists(target) && LauncherVersion(target) >= LauncherVersion(bundled)) return;
             static byte[] Hash(string path) { using var f = File.OpenRead(path); return SHA256.HashData(f); }
             if (File.Exists(target) && Hash(bundled).SequenceEqual(Hash(target))) return;
             var tmp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";

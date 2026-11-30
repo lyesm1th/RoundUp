@@ -12,13 +12,14 @@ using System.Threading.Tasks;
 
 namespace RoundUp.Launcher;
 
-internal sealed record ReleaseInfo(string Tag, string DownloadUrl, string Sha256);
+internal sealed record ReleaseInfo(string Tag, string DownloadUrl, string Sha256, string? LauncherVersion = null, string? LauncherSha256 = null);
 
 internal static class ReleaseUpdater
 {
     // Public release feed needed for anonymous updates. Never embed a GitHub token in an EXE.
     internal const string ReleaseRepository = "lyesm1th/RoundUp";
     private const string ZipAsset = "RoundUp-App-win-x64.zip";
+    internal const string LauncherAsset = "RoundUpLauncher.exe";
     private const string ManifestAsset = "roundup-update.json";
     private static readonly HttpClient Client = CreateHttpClient();
 
@@ -58,7 +59,7 @@ internal static class ReleaseUpdater
             var zipUrl = "https://github.com/" + ReleaseRepository + "/releases/download/" + tag + "/" + ZipAsset;
             ValidateDownloadUrl(zipUrl);
             LauncherLog.Write("update-feed: direct stable manifest " + tag);
-            return new ReleaseInfo(tag, zipUrl, manifest.Sha256!.ToLowerInvariant());
+            return new ReleaseInfo(tag, zipUrl, manifest.Sha256!.ToLowerInvariant(), manifest.LauncherVersion, manifest.LauncherSha256);
         }
         catch (Exception error)
         {
@@ -91,6 +92,12 @@ internal static class ReleaseUpdater
             manifest.Sha256 is null || manifest.Sha256.Length != 64 ||
             !manifest.Sha256.All(Uri.IsHexDigit))
             throw new InvalidDataException("Маніфест оновлення некоректний.");
+        if (manifest.LauncherVersion is not null || manifest.LauncherSha256 is not null || manifest.Launcher is not null)
+        {
+            if (!Version.TryParse(manifest.LauncherVersion?.TrimStart('v','V'), out var launcherVersion) || launcherVersion.Build < 0 ||
+                !string.Equals(manifest.Launcher, LauncherAsset, StringComparison.Ordinal) || manifest.LauncherSha256 is not { Length: 64 } || !manifest.LauncherSha256.All(Uri.IsHexDigit))
+                throw new InvalidDataException("Маніфест лаунчера некоректний.");
+        }
         return manifest;
     }
 
@@ -125,7 +132,7 @@ internal static class ReleaseUpdater
         var manifest = ParseManifest(manifestText);
         if (!string.Equals(manifest.Version!.Trim().TrimStart('v','V'),tag.TrimStart('v','V'),StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Версії GitHub та маніфесту не збігаються.");
-        return new ReleaseInfo(tag, zipUrl, manifest.Sha256!.ToLowerInvariant());
+        return new ReleaseInfo(tag, zipUrl, manifest.Sha256!.ToLowerInvariant(), manifest.LauncherVersion, manifest.LauncherSha256);
     }
 
     private static void ValidateDownloadUrl(string url)
@@ -244,5 +251,8 @@ internal static class ReleaseUpdater
         public string? Archive { get; set; }
         public string? Executable { get; set; }
         public string? Sha256 { get; set; }
+        public string? Launcher { get; set; }
+        public string? LauncherVersion { get; set; }
+        public string? LauncherSha256 { get; set; }
     }
 }
