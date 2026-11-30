@@ -710,7 +710,8 @@
     panel.append(meta);
     const localLink=btn("Локальні фото та заміри",()=>{}, "ru-cloud-local-link");
     localLink.hidden=true;panel.append(localLink);
-    void findLocalRecords(id).then(records=>{
+    const localRecords=findLocalRecords(id).catch(()=>[]);
+    void localRecords.then(records=>{
       if(records.length&&panel.contains(localLink)&&state.selected===id){
         localLink.hidden=false;
         localLink.addEventListener("click",()=>{closePanel();bridge.openLocalObject?.(records[0].id);});
@@ -729,11 +730,48 @@
       state.responsibleId=responses[0].responsibleId??null;
       state.visits = responses[1].visits || [];
       state.messages = responses[2].messages || [];
-      paintDetails(body, obj);
+      paintDetails(body, obj, localRecords);
     } catch (error) { if(panel.contains(body)){body.replaceChildren();body.append(btn("Повторити",()=>openObject(id,false)));notice(error.message,true);} }
   }
 
-  function visitPhotoCard(visit, body, cache, immediate=false) {
+  // Match the visit, not just the location: several visits may have different photos.
+  async function localPhotosForVisit(visit, records) {
+    const candidates=await records;
+    const project=String(bridge.state.currentProjectId||"default").slice(0,100);
+    const matching=await Promise.all(candidates.map(async record=>{
+      const payload=await payloadFor(record,project).catch(()=>null);
+      return {record,payload};
+    }));
+    const exact=matching.filter(({payload})=>payload&&(payload.id===visit.id||payload.visitAliases.includes(visit.id)));
+    const archive=safeText(visit.note).match(/(?:^|\n)Архів:\s*([^\r\n]+)/i)?.[1]?.trim();
+    const normalize=value=>safeText(value).trim().normalize("NFC").toLowerCase();
+    let selected=null;
+    if(exact.length===1)selected=exact[0].record;
+    else if(exact.length>1)return [];
+    else if(archive){
+      const fromArchive=matching.filter(({record})=>normalize(record.sourceName)===normalize(archive));
+      const dated=fromArchive.filter(({record})=>localDay(record)===visit.visit_date);
+      if(dated.length===1)selected=dated[0].record;
+      else if(!dated.length&&fromArchive.length===1)selected=fromArchive[0].record;
+    }else {
+      const dated=matching.filter(({record})=>localDay(record)===visit.visit_date);
+      if(dated.length===1)selected=dated[0].record;
+    }
+    if(!selected)return [];
+    // Only existing local core media URLs, or images already held by the local UI.
+    return (selected.images||[]).flatMap(photo=>{
+      const src=safeText(photo.src);
+      let allowed=/^data:image\/(?:jpeg|png|webp|gif|bmp);base64,/i.test(src);
+      try{
+        const url=new URL(src,location.href);
+        allowed=allowed||(url.origin===location.origin&&(/^\/api\/(?:media|photos)\//.test(url.pathname)||url.protocol==="blob:"));
+      }catch{}
+      if(!allowed)return [];
+      const edit=photo.asset?bridge.state.library?.photoEdits?.[selected.id+"|"+photo.asset]:null;
+      return [{src,note:safeText(edit?.note??photo.note).trim(),name:safeText(photo.name)}];
+    });
+  }
+  function visitPhotoCard(visit, body, cache, immediate=false, localRecords=Promise.resolve([])) {
     const card=el("article","ru-cloud-visit ru-cloud-photo-card");
     card.append(el("strong","ru-cloud-visit-heading",visit.visit_date+" · "+visit.manager_name));
     const photos=el("div","ru-cloud-photo-list ru-cloud-gallery");
@@ -757,15 +795,55 @@
       return cache.get(path);
     }
     let loading=false,loaded=false;
+    function imageTile(src,index,note=""){
+      const wrapper=el("div","ru-cloud-gallery-item");
+      const tile=el("button","ru-cloud-gallery-tile");tile.type="button";
+      tile.setAttribute("aria-label","Збільшити фото "+(index+1));
+      const img=el("img","ru-cloud-visit-photo");img.alt="Фото "+(index+1)+" · "+visit.visit_date;img.decoding="async";
+      img.src=src;tile.append(img);wrapper.append(tile);
+      if(note)wrapper.append(el("p","ru-cloud-local-photo-note",note));
+      tile.addEventListener("click",()=>{const enlarged=wrapper.classList.toggle("is-enlarged");tile.classList.toggle("is-enlarged",enlarged);tile.setAttribute("aria-label",(enlarged?"Зменшити":"Збільшити")+" фото "+(index+1));});
+      photos.append(wrapper);
+      return {wrapper,img};
+    }
+    async function drawLocal(){
+      const local=await localPhotosForVisit(visit,localRecords);
+      if(!current()||!local.length)return false;
+      const checks=local.map((photo,index)=>{
+        const {wrapper,img}=imageTile(photo.src,index,photo.note);
+        return new Promise(resolve=>{
+          let done=false;
+          const finish=ok=>{if(done)return;done=true;clearTimeout(timer);if(!ok)wrapper.remove();resolve(ok);};
+          const timer=setTimeout(()=>finish(false),8000);
+          img.addEventListener("load",()=>finish(img.naturalWidth>0),{once:true});
+          img.addEventListener("error",()=>finish(false),{once:true});
+          if(img.complete)finish(img.naturalWidth>0);
+        });
+      });
+      const results=await Promise.all(checks);
+      if(!current())return false;
+      if(results.every(Boolean)){
+        status.textContent="Фото з локального архіву · "+results.length;
+        status.hidden=false;loaded=true;return true;
+      }
+      if(results.some(Boolean)){
+        status.textContent="Частину локальних фото не вдалося відкрити.";
+        return "partial";
+      }
+      return false;
+    }
     async function draw(force=false){
       if(loading||(!force&&loaded)||!current())return;
       loading=true;status.hidden=false;status.textContent="Завантаження фотографій…";photos.replaceChildren();
       try{
+        const local=await drawLocal();
+        if(!current()||local===true)return;
         if(force)cache.delete(photoPath);
         const result=await cached(photoPath,force);
         if(!current())return;
         const list=result.photos||[];
-        if(!list.length){status.textContent="Спільних фото поки немає.";loaded=true;return;}
+        if(!list.length){status.textContent=local==="partial"?"Показано доступні локальні фото. Решта відсутні у спільному сховищі.":/фото\s+(?:залишилися|залишились)\s+локально|локальних фото\s*:/i.test(safeText(visit.note))?"Фото залишилися в оригінальному ZIP, але цей файл не вдалося знайти або зіставити на цьому ПК.":"Фото цього виїзду відсутні.";loaded=true;return;}
+        if(local==="partial")photos.replaceChildren();
         let failed=0;
         const tiles=list.map((photo,i)=>{
           const tile=el("button","ru-cloud-gallery-tile");tile.type="button";tile.disabled=true;
@@ -803,7 +881,7 @@
     return card;
   }
 
-  function paintDetails(body, obj) {
+  function paintDetails(body, obj, localRecords) {
     body.replaceChildren();
     const tabs=el("div","ru-cloud-object-tabs");tabs.setAttribute("role","tablist");body.append(tabs);
     const sections={};
@@ -813,7 +891,7 @@
     const overview=section("overview","Об’єкт"),visits=section("visits","Виїзди ("+Number(obj.visit_count||0)+")"),plans=section("plans","Планування"),chat=section("chat","Чат ("+state.messages.length+")");
     const photoCache=new Map();
     if(state.visits.length){
-      overview.append(el("h4","","Фото та примітка останнього виїзду"),visitPhotoCard(state.visits[0],body,photoCache,true));
+      overview.append(el("h4","","Фото та примітка останнього виїзду"),visitPhotoCard(state.visits[0],body,photoCache,true,localRecords));
       if(state.visits.length>1)overview.append(btn("Усі фото та виїзди",()=>selectTab("visits")));
     }
     overview.append(el("h4","","Статус роботи"));
@@ -873,7 +951,7 @@
     }
     visits.append(el("h4", "", "Історія виїздів"));
     if(!state.visits.length)visits.append(el("p","ru-cloud-muted","Ще немає виїздів."));
-    for (const visit of state.visits.slice(0,30)) visits.append(visitPhotoCard(visit,body,photoCache));
+    for (const visit of state.visits.slice(0,30)) visits.append(visitPhotoCard(visit,body,photoCache,false,localRecords));
     const day = field("Дата виїзду", "", "date");
     day.input.value = formDate();
     const note = el("textarea");

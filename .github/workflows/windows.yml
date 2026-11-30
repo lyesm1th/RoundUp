@@ -341,7 +341,7 @@ jobs:
         run: |
           set -euo pipefail
           tag=$(tr -d '\r\n' < release-version.txt)
-          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp 6.4.4 — Фото та примітки виїздів" --notes "Фото останнього виїзду автоматично відкриваються в картці об’єкта. Примітка відображається під відповідною групою фотографій. Історія виїздів завантажує фото автоматично; клік збільшує знімок. Нативний лаунчер та інсталятор повторно використані з 6.4.3; сервер і наявні дані не змінено."
+          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Локальні фото в картці" --notes "Картка об’єкта автоматично показує фото відповідного локального виїзду без переходу в інше вікно. За відсутності локальних фото використовує захищене спільне сховище. Локальні примітки до фото відображаються під знімком. Сервер і наявні дані не змінено."
           gh release edit "$tag" --draft=false --latest
 
   field-economy:

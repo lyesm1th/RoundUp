@@ -154,3 +154,11 @@
 .ru-inbox-card.unread{border-left:4px solid #169b7d;background:#f0faf5}
 .ru-inbox-card small{display:block;margin:5px 0;color:#53777a}
 .ru-inbox-card p{white-space:pre-wrap}
+
+/* Local photos occupy the main object gallery, without opening another view. */
+.ru-cloud-gallery-item{min-width:0;display:flex;flex-direction:column;gap:5px}
+.ru-cloud-gallery-item .ru-cloud-gallery-tile{width:100%;max-height:440px}
+.ru-cloud-gallery-item.is-enlarged{grid-column:1/-1}
+.ru-cloud-gallery-item.is-enlarged .ru-cloud-gallery-tile{max-height:65vh}
+.ru-cloud-local-photo-note{margin:2px 0 6px;white-space:pre-wrap;overflow-wrap:anywhere;color:#173543;font-size:13px}
+.ru-cloud-gallery:has(> :only-child){grid-template-columns:minmax(0,1fr)}
