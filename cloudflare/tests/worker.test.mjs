@@ -299,3 +299,19 @@ test("field Workers deployment has the same restricted CORS policy",async()=>{
  const forbidden=await worker.fetch(new Request(api+"/v1/setup",{method:"POST",headers:{origin}}),{DB:mockDb()});
  assert.equal(forbidden.status,403);
 });
+
+test("R2 budget reserves once, rejects overflow and preserves old photos",async()=>{
+ const {DatabaseSync}=await import("node:sqlite");
+ const {readFileSync}=await import("node:fs");
+ const db=new DatabaseSync(":memory:");
+ db.exec(readFileSync(new URL("../schema.sql",import.meta.url),"utf8"));
+ db.prepare("INSERT INTO photo_budget(id,ready,init_token,started_at,used_bytes) VALUES(1,1,'test','2026-11-30',7999999000)").run();
+ const reserve=db.prepare("INSERT INTO photo_reservations(storage_key,size_bytes,created_at) VALUES(?,?,'2026-11-30') ON CONFLICT(storage_key) DO NOTHING");
+ reserve.run("first",600);reserve.run("first",600);
+ assert.equal(db.prepare("SELECT used_bytes FROM photo_budget").get().used_bytes,7999999600);
+ assert.throws(()=>reserve.run("second",500),/ROUNDUP_PHOTO_BUDGET/);
+ assert.equal(db.prepare("SELECT COUNT(*) AS n FROM photo_reservations").get().n,1);
+ reserve.run("third",400);
+ assert.equal(db.prepare("SELECT used_bytes FROM photo_budget").get().used_bytes,8000000000);
+ db.close();
+});

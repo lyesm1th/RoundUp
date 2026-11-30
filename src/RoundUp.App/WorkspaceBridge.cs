@@ -213,6 +213,7 @@ internal sealed class WorkspaceBridge
                 return ImportQueue(action, root);
 
             case "api":
+            {
                 if (_token is null) throw new WorkspaceError(401, "Спочатку увійдіть у спільне середовище.");
                 var method = GetString(root, "method").ToUpperInvariant();
                 var path = GetString(root, "path");
@@ -248,6 +249,7 @@ internal sealed class WorkspaceBridge
                     }
                 }
                 return result;
+            }
 
             default:
                 throw new WorkspaceError(400, "Невідома команда спільного середовища.");
