@@ -511,8 +511,8 @@ async function importVisit(db,request,user) {
   let objectId=null;
   if((exact.results||[]).length>1)bad(409,"Кілька відповідних об’єктів; потрібна ручна перевірка");
   if(exact.results?.length===1)objectId=exact.results[0].id;
-  if(!objectId){
-    // Only visible objects; match a unique same-name site within the established 12m radius.
+  if(!objectId&&!/^(?:об[’\x27]єкт\s*\d+|gps-об[’\x27]єкт)$/i.test(title)){
+    // Generic placeholder names are not reliable identities. Match only a unique named visible site.
     const pad=12/111000, lonPad=Math.min(180,pad/Math.max(.001,Math.cos(lat*Math.PI/180)));
     const nearby=await db.prepare("SELECT o.id,o.title,o.lat,o.lon FROM objects o WHERE o.lat BETWEEN ? AND ? AND o.lon BETWEEN ? AND ? AND "+objectVisibilitySql()+" LIMIT 201").bind(lat-pad,lat+pad,lon-lonPad,lon+lonPad,user.role,user.id,user.id).all();
     if((nearby.results||[]).length>200)bad(409,"Забагато сусідніх точок для автоматичного зіставлення");

@@ -252,7 +252,8 @@
     const keys=new Set([record.sourceKey]);
     const match=String(record.id||"").match(/^obj-([0-9a-f]+)-(\d+)-\d+$/i);
     if(match&&record.sourceName)keys.add(record.sourceName+":"+match[2]+":"+match[1]);
-    return Promise.all([...keys].map(key=>stableUuid("roundup-object-v1|"+projectId+"|"+key+"|"+record.id)));
+    const projects=[...new Set([projectId,"default"])];
+    return Promise.all(projects.flatMap(project=>[...keys].map(key=>stableUuid("roundup-object-v1|"+project+"|"+key+"|"+record.id))));
   }
   async function findLocalRecords(id) {
     const records=bridge.state.records||[];
@@ -820,7 +821,7 @@
   const mapCanvas=document.getElementById("mapCanvas"),mapArea=document.getElementById("mapArea");
   const pins=el("div","ru-cloud-pins");mapCanvas?.append(pins);
   const routeBar=el("div","ru-cloud-routebar");mapCanvas?.append(routeBar);
-  const mapTools=el("div","ru-cloud-map-controls");
+  const mapTools=el("div","ru-cloud-map-controls");mapTools.hidden=true;
   const mode=el("select");mode.setAttribute("aria-label","Режим карти");mode.append(new Option("Спільна карта","shared"),new Option("Локальна карта","local"));
   const manager=el("select");manager.setAttribute("aria-label","Менеджер спільної карти");
   const status=el("span","ru-cloud-sync-status");

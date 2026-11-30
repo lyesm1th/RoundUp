@@ -51,34 +51,53 @@ async function pendingCount(){
 async function drain(){
  if(!user||!token||busy)return;
  const actor=user.id,session=token;busy=true;lastError="";
+ const current=()=>user?.id===actor&&token===session;
  try{
   const jobs=(await all()).filter(x=>x.owner===actor&&!x.done);
   lastCount=jobs.reduce((sum,x)=>sum+x.items.length,0);
+  let failed=0;
+  // Send GPS and notes for the entire route first, even if R2 is unavailable.
   for(const job of jobs){
-   while(job.items.length){
-    if(user?.id!==actor||token!==session)return;
-    const item=job.items[0];
-    showStatus("Синхронізація звіту · залишилось "+lastCount+" точок");
-    let receipt=item.receipt;
-    if(!receipt){
-     receipt=await call("/v1/import-visit","POST",item.payload,session);
-     item.receipt=receipt;await put(job);
+   for(const item of job.items){
+    if(!current())return;
+    if(item.receipt)continue;
+    showStatus("Передаємо GPS-точки та коментарі…");
+    try{
+     item.receipt=await call("/v1/import-visit","POST",item.payload,session);
+     await put(job);
+    }catch(error){
+     if(error.status===401||error.status===429||!error.status||error.status>=500)throw error;
+     failed++;lastError=error.message;
     }
-    for(const photo of item.photos){
-     if(photo.sent)continue;
-     if(user?.id!==actor||token!==session)return;
-     await call("/v1/visits/"+receipt.visitId+"/photos/"+photo.id,"PUT",photo.blob,session);
-     photo.sent=true;await put(job);
-    }
-    job.items.shift();lastCount--;job.done=job.items.length===0;
-    await put(job);
    }
   }
-  showStatus("Усі готові звіти цього акаунта синхронізовано.");
+  // Photos are independently retryable. A rejected photo never blocks other points.
+  for(const job of jobs){
+   for(const item of job.items){
+    if(!item.receipt)continue;
+    for(const photo of item.photos){
+     if(photo.sent)continue;
+     if(!current())return;
+     showStatus("Передаємо фотографії · "+lastCount+" незавершених точок");
+     try{
+      await call("/v1/visits/"+item.receipt.visitId+"/photos/"+photo.id,"PUT",photo.blob,session);
+      photo.sent=true;photo.blob=null;await put(job);
+     }catch(error){
+      if(error.status===401||error.status===429||!error.status||error.status>=500)throw error;
+      failed++;lastError=error.message;
+     }
+    }
+   }
+   job.items=job.items.filter(item=>!item.receipt||item.photos.some(photo=>!photo.sent));
+   job.done=job.items.length===0;await put(job);
+  }
+  lastCount=await pendingCount();
+  if(lastCount||failed)showStatus("GPS передано для підтверджених точок; залишилось "+lastCount+" незавершених записів. "+lastError,true);
+  else showStatus("Усі готові звіти цього акаунта синхронізовано.");
  }catch(error){
   lastError=error.message;
   if(error.status===401){token=null;user=null;render();showStatus("Сесія завершена. Увійди знову; чергу збережено.",true);}
-  else showStatus("У черзі: "+lastCount+" · "+lastError+". ZIP та фотографії залишилися на пристрої.",true);
+  else {lastCount=await pendingCount().catch(()=>lastCount);showStatus("У черзі: "+lastCount+" · "+lastError+". Непередані дані та фото залишилися на пристрої.",true);}
  }finally{busy=false;}
 }
 async function queueReport(meta,objects){
