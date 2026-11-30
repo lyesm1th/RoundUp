@@ -164,3 +164,24 @@ WHEN NOT EXISTS(SELECT 1 FROM photo_reservations WHERE storage_key=NEW.storage_k
 BEGIN SELECT RAISE(ABORT,'ROUNDUP_PHOTO_BUDGET'); END;
 CREATE TRIGGER IF NOT EXISTS photo_budget_count AFTER INSERT ON photo_reservations
 BEGIN UPDATE photo_budget SET used_bytes=used_bytes+NEW.size_bytes WHERE id=1; END;
+
+
+-- Web Push opt-in: endpoints and VAPID private keys never leave the server.
+CREATE TABLE IF NOT EXISTS push_config (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  private_jwk TEXT NOT NULL,
+  public_key TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  endpoint_hash TEXT PRIMARY KEY,
+  endpoint TEXT NOT NULL,
+  p256dh TEXT NOT NULL,
+  auth_secret TEXT NOT NULL,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_id TEXT NOT NULL REFERENCES api_tokens(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_reminder_day TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_push_owner ON push_subscriptions(user_id);
+CREATE INDEX IF NOT EXISTS idx_push_token ON push_subscriptions(token_id);

@@ -1,3 +1,4 @@
+import {loadVapid,validEndpoint,decode64,messagePush,reminderPush} from "./push.mjs";
 // RoundUp shared workspace API. Independent of the original GeoZamir process.
 const MAX_BODY = 64 * 1024;
 const DAY_MS = 86400000;
@@ -665,7 +666,37 @@ async function periodReport(db,user,url){
  return respond({from,to,visits:visits.results||[],plans:plans.results||[],overdue:(late.results||[]).slice(0,200),overdueTruncated:(late.results||[]).length>200});
 }
 
-async function route(request, env) {
+
+async function pushSubscription(db,request,user,path){
+ if(request.method==="GET"&&path==="/v1/push/key"){
+   const config=await loadVapid(db,true);
+   if(!config)bad(503,"Push ще не налаштований");
+   return respond({publicKey:config.public_key});
+ }
+ if(request.method!=="POST")bad(405,"Недозволений метод");
+ const data=await inputJSON(request),endpoint=data.endpoint;
+ if(!validEndpoint(endpoint))bad(400,"Непідтримуваний push endpoint");
+ const hash=await tokenHash(endpoint);
+ if(path==="/v1/push/unsubscribe"){
+   await db.prepare("DELETE FROM push_subscriptions WHERE endpoint_hash=? AND user_id=?").bind(hash,user.id).run();
+   return respond({ok:true});
+ }
+ if(path!=="/v1/push/subscribe")bad(404,"Невідомий запит");
+ const p256dh=data.keys?.p256dh,authSecret=data.keys?.auth;
+ try{const pub=decode64(p256dh),auth=decode64(authSecret);if(pub.length!==65||pub[0]!==4||auth.length!==16)throw Error();
+   await crypto.subtle.importKey("raw",pub,{name:"ECDH",namedCurve:"P-256"},false,[]);
+ }catch{bad(400,"Некоректні ключі підписки");}
+ const token=await db.prepare("SELECT id FROM api_tokens WHERE token_hash=? AND user_id=? AND revoked_at IS NULL").bind(await tokenHash(request.headers.get("authorization").slice(7)),user.id).first();
+ if(!token)bad(401,"Сесія недійсна");
+ await db.prepare("DELETE FROM push_subscriptions WHERE user_id=? AND (token_id IN(SELECT id FROM api_tokens WHERE revoked_at IS NOT NULL) OR token_id IN(SELECT token_id FROM password_sessions WHERE expires_at<=?))").bind(user.id,now()).run();
+ const count=await db.prepare("SELECT COUNT(*) AS n FROM push_subscriptions WHERE user_id=? AND endpoint_hash<>?").bind(user.id,hash).first();
+ if(Number(count?.n||0)>=5)bad(409,"До п’яти пристроїв на акаунт");
+ const date=now();
+ await db.prepare("INSERT INTO push_subscriptions(endpoint_hash,endpoint,p256dh,auth_secret,user_id,token_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(endpoint_hash) DO UPDATE SET endpoint=excluded.endpoint,p256dh=excluded.p256dh,auth_secret=excluded.auth_secret,user_id=excluded.user_id,token_id=excluded.token_id,updated_at=excluded.updated_at,last_reminder_day=NULL").bind(hash,endpoint,p256dh,authSecret,user.id,token.id,date,date).run();
+ return respond({ok:true});
+}
+
+async function route(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname.split("/").filter(Boolean);
   const method = request.method.toUpperCase();
@@ -700,6 +731,7 @@ async function route(request, env) {
     if (path[3] === "password" && path.length === 4 && method === "POST") return changeCredential(db,request,user,id);
     if (path[3] === "rotate-token" && path.length === 4 && method === "POST") return rotateUserToken(db, id);
   }
+  if (["/v1/push/key","/v1/push/subscribe","/v1/push/unsubscribe"].includes(url.pathname)) return pushSubscription(db,request,user,url.pathname);
   if (method === "GET" && url.pathname === "/v1/backup") return backupPage(db,user,url);
   if (method === "GET" && url.pathname === "/v1/report") return periodReport(db,user,url);
   if (method === "GET" && url.pathname === "/v1/dashboard") return dashboard(db,user);
@@ -728,7 +760,7 @@ async function route(request, env) {
     }
     if (path.length === 4 && path[3] === "messages") {
       if (method === "GET") { await visibleObject(db, user, id); return listMessages(db, id); }
-      if (method === "POST") { await visibleObject(db, user, id); return addMessage(db, request, user, id); }
+      if (method === "POST") { await visibleObject(db, user, id); const result=await addMessage(db, request, user, id); if(result.status===201&&ctx?.waitUntil)ctx.waitUntil(messagePush(db,id,user.id).catch(()=>{}));return result; }
     }
     if (path.length === 4 && path[3] === "history" && method === "GET") {
       await visibleObject(db, user, id); return listActivity(db, id);
@@ -738,18 +770,19 @@ async function route(request, env) {
   bad(404, "Невідомий запит");
 }
 export default {
-  async fetch(request, env) {
+  async scheduled(controller,env,ctx){if(env.DB)ctx.waitUntil(reminderPush(env.DB,controller.scheduledTime).catch(()=>{}));},
+  async fetch(request, env, ctx) {
     const requestOrigin=request.headers.get("origin");
     const field=FIELD_ORIGINS.has(requestOrigin);
     const url=new URL(request.url);
-    const fieldPath=/^\/v1\/(login|me|logout|import-visit|notifications)$/.test(url.pathname)||/^\/v1\/visits\/[0-9a-f-]+\/photos(?:\/[0-9a-f-]+)?$/i.test(url.pathname);
+    const fieldPath=/^\/v1\/(login|me|logout|import-visit|notifications|push\/(?:key|subscribe|unsubscribe))$/.test(url.pathname)||/^\/v1\/visits\/[0-9a-f-]+\/photos(?:\/[0-9a-f-]+)?$/i.test(url.pathname);
     const fieldChat=/^\/v1\/objects\/[0-9a-f-]+\/messages$/i.test(url.pathname);
     const cors={"access-control-allow-origin":requestOrigin || "null","access-control-allow-methods":"GET, POST, PUT, OPTIONS","access-control-allow-headers":"Authorization, Content-Type","access-control-max-age":"600","vary":"Origin"};
     if(field&&request.method==="OPTIONS")return new Response(null,{status:fieldPath||fieldChat?204:403,headers:cors});
     let response;
     try {
       if(field&&!fieldPath&&!fieldChat)bad(403,"Цей запит недоступний з польового журналу");
-      response=await route(request,env);
+      response=await route(request,env,ctx);
     } catch(error){if(!(error instanceof ApiError))console.error("RoundUp workspace API error",error);response=fail(error);}
     if(!field)return response;
     const headers=new Headers(response.headers);for(const [k,v] of Object.entries(cors))headers.set(k,v);

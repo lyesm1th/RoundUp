@@ -28,6 +28,7 @@ jobs:
           node --check field/sync.js
           node --check field/sw.js
           node --test cloudflare/tests/worker.test.mjs
+          python3 -c "import sqlite3; sqlite3.connect(':memory:').executescript(open('cloudflare/schema.sql', encoding='utf-8').read())"
       - name: Deploy compatible API and static field journal
         working-directory: cloudflare
         env:
@@ -37,6 +38,7 @@ jobs:
           set -euo pipefail
           npm install --no-audit --no-fund --no-package-lock
           node prepare-deployment.mjs
+          npx wrangler d1 execute roundup-shared --remote --file=./schema.sql
           npx wrangler deploy --keep-vars
           npx wrangler deploy --config field-worker.jsonc
       - name: Verify public field assets and restricted API CORS

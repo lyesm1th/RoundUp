@@ -10,5 +10,10 @@
       "database_name": "roundup-shared",
       "database_id": "REPLACE_WITH_THE_ID_RETURNED_BY_WRANGLER_D1_CREATE"
     }
-  ]
+  ],
+  "triggers": {
+    "crons": [
+      "0 6 * * *"
+    ]
+  }
 }

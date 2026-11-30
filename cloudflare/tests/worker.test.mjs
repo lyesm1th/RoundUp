@@ -353,3 +353,37 @@ test("period report validates dates and scopes visits, plans and overdue to acto
  assert.equal(statements.length,3);
  for(const q of statements){assert.ok(q.sql.includes("object_access"));assert.ok(q.args.includes(managerId));}
 });
+
+
+test("push endpoints are authenticated and reject untrusted destinations",async()=>{
+ const db=mockDb();
+ const result=await jsonResponse(makeRequest("/v1/push/subscribe","POST",{endpoint:"https://127.0.0.1/private"},bearer),db);
+ assert.equal(result.status,400);
+ assert.equal((await jsonResponse(makeRequest("/v1/push/key"),db)).status,401);
+ assert.equal((await jsonResponse(makeRequest("/v1/push/unsubscribe","POST",{endpoint:"https://fcm.googleapis.com/fcm/send/example"},bearer),db)).status,200);
+});
+test("Web Push encrypts a minimal notification and produces verifiable VAPID",async()=>{
+ const {encryptPush,newVapid,vapidAuthorization,decode64,b64url,validEndpoint}=await import("../src/push.mjs");
+ assert.equal(validEndpoint("https://fcm.googleapis.com/fcm/send/test"),true);
+ assert.equal(validEndpoint("https://fcm.googleapis.com.attacker.invalid/test"),false);
+ assert.equal(validEndpoint("https://web.push.apple.com:8443/test"),false);
+ const enc=s=>new TextEncoder().encode(s);
+ const concat=(...parts)=>new Uint8Array(parts.flatMap(x=>Array.from(x)));
+ const hkdf=async(secret,salt,info,len)=>new Uint8Array(await crypto.subtle.deriveBits({name:"HKDF",hash:"SHA-256",salt,info},await crypto.subtle.importKey("raw",secret,"HKDF",false,["deriveBits"]),len*8));
+ const pair=await crypto.subtle.generateKey({name:"ECDH",namedCurve:"P-256"},true,["deriveBits"]);
+ const pub=new Uint8Array(await crypto.subtle.exportKey("raw",pair.publicKey)),auth=crypto.getRandomValues(new Uint8Array(16));
+ const encrypted=await encryptPush({p256dh:b64url(pub),auth_secret:b64url(auth)},"reminder");
+ const salt=encrypted.slice(0,16),idlen=encrypted[20],sender=encrypted.slice(21,21+idlen);
+ assert.equal(idlen,65);assert.equal(new DataView(encrypted.buffer).getUint32(16),4096);
+ const peer=await crypto.subtle.importKey("raw",sender,{name:"ECDH",namedCurve:"P-256"},false,[]);
+ const shared=new Uint8Array(await crypto.subtle.deriveBits({name:"ECDH",public:peer},pair.privateKey,256));
+ const ikm=await hkdf(shared,auth,concat(enc("WebPush: info\0"),pub,sender),32);
+ const key=await crypto.subtle.importKey("raw",await hkdf(ikm,salt,enc("Content-Encoding: aes128gcm\0"),16),{name:"AES-GCM"},false,["decrypt"]);
+ const plaintext=new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv:await hkdf(ikm,salt,enc("Content-Encoding: nonce\0"),12)},key,encrypted.slice(21+idlen)));
+ assert.equal(plaintext.at(-1),2);assert.deepEqual(JSON.parse(new TextDecoder().decode(plaintext.slice(0,-1))),{kind:"reminder"});
+ const config=await newVapid(),header=await vapidAuthorization(config,"https://fcm.googleapis.com/fcm/send/test",1000000);
+ const token=header.split("t=")[1].split(",")[0],parts=token.split(".");
+ const claims=JSON.parse(new TextDecoder().decode(decode64(parts[1])));assert.equal(claims.aud,"https://fcm.googleapis.com");assert.equal(claims.exp,1043200);
+ const publicKey=await crypto.subtle.importKey("raw",decode64(config.public_key),{name:"ECDSA",namedCurve:"P-256"},false,["verify"]);
+ assert.equal(await crypto.subtle.verify({name:"ECDSA",hash:"SHA-256"},publicKey,decode64(parts[2]),enc(parts[0]+"."+parts[1])),true);
+});

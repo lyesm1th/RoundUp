@@ -209,6 +209,61 @@ function initMobileInbox(){
  bell.onclick=open;banner.onclick=open;paintMobileBell();setInterval(()=>void pollMobileInbox(),10000);document.addEventListener("visibilitychange",()=>{if(!document.hidden)void pollMobileInbox(true);});
 }
 
+
+let pushButton=null,pushLine=null,pushBusy=false;
+const pushSupported=()=>("serviceWorker" in navigator)&&("PushManager" in window)&&("Notification" in window);
+async function pushRegistration(){
+ if(!pushSupported())throw Error("Push не підтримується. На iPhone додайте RoundUp на головний екран.");
+ return await Promise.race([navigator.serviceWorker.ready,new Promise((_,reject)=>setTimeout(()=>reject(Error("Service Worker ще не готовий")),10000))]);
+}
+function pushKeyBytes(value){return Uint8Array.from(atob(value.replace(/-/g,"+").replace(/_/g,"/").padEnd(Math.ceil(value.length/4)*4,"=")),c=>c.charCodeAt(0));}
+async function registerPush(reg,session,actor,create){
+ const key=(await call("/v1/push/key","GET",null,session)).publicKey;
+ if(user?.id!==actor||token!==session)throw Error("Акаунт змінено.");
+ let sub=await reg.pushManager.getSubscription();
+ const bytes=pushKeyBytes(key);
+ if(sub?.options?.applicationServerKey){const old=new Uint8Array(sub.options.applicationServerKey);if(old.length!==bytes.length||old.some((x,i)=>x!==bytes[i])){await sub.unsubscribe();sub=null;}}
+ if(!sub&&create)sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:bytes});
+ if(!sub)return false;
+ if(user?.id!==actor||token!==session){await sub.unsubscribe();throw Error("Акаунт змінено.");}
+ await call("/v1/push/subscribe","POST",sub.toJSON(),session);
+ return true;
+}
+async function refreshPush(rebind=false){
+ if(!pushButton)return;
+ pushButton.hidden=!user;
+ if(!user)return;
+ if(!pushSupported()){pushButton.disabled=true;pushLine.textContent="Push недоступний у цьому браузері. На iPhone встановіть PWA на головний екран.";return;}
+ if(Notification.permission==="denied"){pushButton.disabled=true;pushLine.textContent="Сповіщення вимкнені в налаштуваннях браузера.";return;}
+ pushButton.disabled=pushBusy;
+ try{
+  const reg=await pushRegistration(),sub=await reg.pushManager.getSubscription();
+  if(!user)return;
+  if(sub&&rebind&&Notification.permission==="granted")await registerPush(reg,token,user.id,false);
+  const active=!!(await reg.pushManager.getSubscription());
+  pushButton.textContent=active?"Вимкнути push":"Увімкнути push";
+  pushLine.textContent=active?"Push увімкнено на цьому пристрої. Сповіщення не містять даних об’єкта.":"Дозволяє отримувати нагадування та повідомлення навіть після закриття додатка.";
+ }catch(e){pushLine.textContent=e.message;}
+}
+async function togglePush(){
+ if(pushBusy||!user||!token)return;
+ pushBusy=true;pushButton.disabled=true;
+ const session=token,actor=user.id;
+ try{
+  // Permission must be requested directly from the click gesture.
+  if(Notification.permission!=="granted"&&await Notification.requestPermission()!=="granted")throw Error("Дозвіл на сповіщення не надано.");
+  const reg=await pushRegistration(),sub=await reg.pushManager.getSubscription();
+  if(sub){await call("/v1/push/unsubscribe","POST",{endpoint:sub.endpoint},session);await sub.unsubscribe();}
+  else await registerPush(reg,session,actor,true);
+ }catch(e){pushLine.textContent=e.message;return;}
+ finally{pushBusy=false;pushButton.disabled=false;}
+ await refreshPush();
+}
+async function removePush(session){
+ if(!pushSupported())return;
+ try{const reg=await navigator.serviceWorker.getRegistration();const sub=await reg?.pushManager.getSubscription();if(sub){try{await call("/v1/push/unsubscribe","POST",{endpoint:sub.endpoint},session);}finally{await sub.unsubscribe();}}}catch{}
+}
+
 function init(){
  if(initialized)return;account=document.getElementById("roundupAccount");if(!account)return;initialized=true;
  account.append(el("h2","Спільне середовище RoundUp"));actorLine=el("p");account.append(actorLine);
@@ -219,17 +274,18 @@ function init(){
  const sign=el("button","Увійти","btn btn-dark");sign.type="submit";loginForm.append(u,p,sign);account.append(loginForm);
  actions=el("div",undefined,"field-actions");const retry=el("button","Синхронізувати зараз","btn btn-soft");retry.type="button";retry.onclick=()=>void drain(true);
  const logout=el("button","Вийти","btn btn-outline");logout.type="button";logout.onclick=async()=>{
-  if(busy){showStatus("Спочатку заверши поточну передачу або дочекайся повідомлення про помилку.");return;}
-  const session=token;user=null;token=null;resetMobileInbox();render();showStatus("Вийшли. Незавершені звіти залишились у черзі свого акаунта.");
-  if(session)try{await call("/v1/logout","POST",null,session);}catch{}
+  if(busy||pushBusy){showStatus("Спочатку заверши поточну передачу або дочекайся повідомлення про помилку.");return;}
+  const session=token;user=null;token=null;resetMobileInbox();render();pushLine.textContent="";showStatus("Вийшли. Незавершені звіти залишились у черзі свого акаунта.");
+  if(session){await removePush(session);try{await call("/v1/logout","POST",null,session);}catch{}}
  };
- actions.append(retry,logout);account.append(actions);
+ pushButton=el("button","Увімкнути push","btn btn-soft");pushButton.type="button";pushButton.onclick=()=>void togglePush();pushButton.hidden=true;
+ pushLine=el("p","","field-push-status");actions.append(retry,pushButton,logout);account.append(actions,pushLine);
  statusLine=el("p","ZIP-звіти працюють також без входу.");statusLine.setAttribute("role","status");statusLine.setAttribute("aria-live","polite");account.append(statusLine);
  loginForm.onsubmit=async e=>{
   e.preventDefault();sign.disabled=true;showStatus("Авторизація…");
   try{
    const r=await call("/v1/login","POST",{login:username.value.trim(),password:password.value},null);
-   password.value="";token=r.apiToken;user=r.user;render();paintMobileBell();void pollMobileInbox(true);
+   password.value="";token=r.apiToken;user=r.user;render();paintMobileBell();void refreshPush(true);void pollMobileInbox(true);
    const count=await pendingCount();showStatus(count?"Незавершених точок у черзі: "+count:"Увійшли. Готові звіти синхронізуватимуться автоматично.");
    void drain();
   }catch(error){showStatus(error.message,true);}finally{sign.disabled=false;}
