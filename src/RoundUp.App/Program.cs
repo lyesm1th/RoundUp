@@ -54,6 +54,7 @@ internal static class Program
                 if (login.ShowDialog() != DialogResult.OK || login.Session is null) return;
                 WorkspaceBridge.SetStartupSession(login.Session.Token);
             }
+            SynchronizationContext.SetSynchronizationContext(null);
             WriteLog("RoundUp started: direct GeoZamir connection, no HTTP proxy");
             knownChromeIds = Process.GetProcessesByName("chrome").Select(p => p.Id).ToHashSet();
             StartNativeWindow();

@@ -437,9 +437,10 @@
   }
   async function showPlanEditor(objectId,date,plan=null,returnToObject=false) {
     panel.replaceChildren();heading(plan?"Редагувати виїзд":"Запланувати виїзд");
+    if(returnToObject)shade.classList.add("ru-cloud-object-window");
     const object=el("select"); object.setAttribute("aria-label","Об'єкт");object.append(new Option("Оберіть об'єкт",""));
     for(const o of state.objects)object.append(new Option(o.title,o.id));
-    object.value=objectId||""; if(plan)object.disabled=true;
+    object.value=objectId||""; if(plan||returnToObject)object.disabled=true;
     const day=field("Дата виїзду","","date");day.input.value=date||formDate();
     const manager=el("select");manager.setAttribute("aria-label","Відповідальний");
     const note=el("textarea");note.placeholder="Мета виїзду / коментар";note.value=plan?.note||"";
@@ -647,7 +648,8 @@
     const tabs=el("div","ru-cloud-object-tabs");tabs.setAttribute("role","tablist");body.append(tabs);
     const sections={};
     function section(key,label){const node=el("section","ru-cloud-object-section");node.setAttribute("role","tabpanel");const tab=btn(label,()=>selectTab(key));tab.setAttribute("role","tab");tabs.append(tab);body.append(node);sections[key]={node,tab};return node;}
-    function selectTab(key){state.objectTab=key;for(const [k,{node,tab}] of Object.entries(sections)){node.hidden=k!==key;tab.classList.toggle("is-active",k===key);tab.setAttribute("aria-selected",String(k===key));}}
+    let plansLoaded=false;
+    function selectTab(key){state.objectTab=key;for(const [k,{node,tab}] of Object.entries(sections)){node.hidden=k!==key;tab.classList.toggle("is-active",k===key);tab.setAttribute("aria-selected",String(k===key));}if(key==="plans"&&!plansLoaded){plansLoaded=true;void drawObjectPlans();}}
     const overview=section("overview","Об’єкт"),visits=section("visits","Виїзди ("+Number(obj.visit_count||0)+")"),plans=section("plans","Планування"),chat=section("chat","Чат ("+state.messages.length+")");
     overview.append(el("h4","","Статус роботи"));
     const stage=el("select");stage.setAttribute("aria-label","Статус об’єкта");
@@ -655,14 +657,14 @@
     stage.value=obj.crm_stage||"new";
     const stageSave=btn("Зберегти статус",()=>busy(stageSave,async()=>{
       await api("PATCH","/v1/objects/"+obj.id+"/stage",{stage:stage.value,expectedRevision:Number(obj.crm_revision||0)});
-      await loadObjects();renderSignedIn();notice("Статус збережено.");
+      await loadObjects();if(state.opened&&state.selected===obj.id&&panel.contains(body)){renderSignedIn();notice("Статус збережено.");}
     }));overview.append(stage,stageSave);
     overview.append(el("h4","","Назва та координати"));
     const title=field("Назва об’єкта","");title.input.value=obj.title;title.input.maxLength=160;
     const lat=field("Широта","","number"),lon=field("Довгота","","number");lat.input.step=lon.input.step="any";lat.input.value=obj.lat??"";lon.input.value=obj.lon??"";
     const saveObject=btn("Зберегти дані",()=>busy(saveObject,async()=>{
       const payload={title:title.input.value.trim(),expectedRevision:obj.revision,lat:lat.input.value===""?null:Number(lat.input.value),lon:lon.input.value===""?null:Number(lon.input.value)};
-      await api("PATCH","/v1/objects/"+obj.id,payload);await loadObjects();openObject(obj.id,false);notice("Дані об’єкта збережено.");
+      await api("PATCH","/v1/objects/"+obj.id,payload);await loadObjects();if(state.opened&&state.selected===obj.id&&panel.contains(body)){openObject(obj.id,false);notice("Дані об’єкта збережено.");}
     }));overview.append(title.wrapper,lat.wrapper,lon.wrapper,saveObject);
     overview.append(el("h4", "", "Відповідальні"));
     if (state.user?.role === "admin") {
@@ -680,7 +682,7 @@
         await api("PUT", "/v1/objects/" + obj.id + "/assignments", {
           userIds: checkboxes.filter(x => x.check.checked).map(x => x.id)
         });
-        await loadObjects(); renderSignedIn(); notice("Доступ менеджерів оновлено.");
+        await loadObjects(); if(state.opened&&state.selected===obj.id&&panel.contains(body)){renderSignedIn();notice("Доступ менеджерів оновлено.");}
       }), "is-primary");
       overview.append(save);
     } else {
@@ -697,11 +699,11 @@
     note.rows = 3; note.placeholder = "Коментар після виїзду або з офісу";
     const add = btn("+ Додати виїзд", () => busy(add, async () => {
       await api("POST", "/v1/objects/" + obj.id + "/visits", { visitDate: day.input.value, note: note.value });
-      await loadObjects(); renderSignedIn(); notice("Виїзд додано.");
+      await loadObjects(); if(state.opened&&state.selected===obj.id&&panel.contains(body)){renderSignedIn();notice("Виїзд додано.");}
     }));
     visits.append(day.wrapper, note, add);
     plans.append(el("h4","","Наступні виїзди"),btn("+ Запланувати виїзд",()=>showPlanEditor(obj.id,formDate(),null,true),"is-primary"));
-    const month=field("Місяць","","month");month.input.value=formDate().slice(0,7);plans.append(month.wrapper);
+    const month=field("Місяць","","month");month.input.value=state.calendarMonth||formDate().slice(0,7);plans.append(month.wrapper);
     const planList=el("div");plans.append(planList);
     async function drawObjectPlans(){
       const value=month.input.value;if(!value)return;
@@ -724,7 +726,7 @@
         }
       }catch(error){if(panel.contains(planList))planList.replaceChildren(el("p","ru-cloud-muted",error.message));}
     }
-    month.input.addEventListener("change",drawObjectPlans);void drawObjectPlans();
+    month.input.addEventListener("change",drawObjectPlans);
     chat.append(el("h4", "ru-cloud-chat-anchor", "Чат по об'єкту"));
     const refresh=btn("↻ Оновити повідомлення",()=>busy(refresh,()=>refreshChat(obj.id,messages)));chat.append(refresh);
     const messages = el("div", "ru-cloud-messages");

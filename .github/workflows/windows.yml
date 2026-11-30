@@ -246,8 +246,8 @@ jobs:
             echo "Release already exists; refusing to overwrite"
             exit 1
           fi
-          previous=$(gh release view --json targetCommitish --jq .targetCommitish)
-          git fetch --depth=1 origin "$previous"
+          previous=$(gh release view --json tagName --jq .tagName)
+          git fetch --depth=1 origin "refs/tags/$previous"
           if git diff --quiet FETCH_HEAD "$GITHUB_SHA" -- cloudflare/; then echo "cloud=false" >> "$GITHUB_OUTPUT"; else echo "cloud=true" >> "$GITHUB_OUTPUT"; fi
       - name: Validate and migrate CRM API (additive)
         if: steps.release-plan.outputs.cloud == 'true'
