@@ -1,0 +1,65 @@
+name: Preview Cloudflare read-only audit
+on:
+  push:
+    branches: [release/6.4.0-preview.1]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate Worker and schema
+        working-directory: cloudflare
+        run: |
+          node --check src/worker.mjs
+          node --test tests/worker.test.mjs
+          python3 -c "import sqlite3; sqlite3.connect(':memory:').executescript(open('schema.sql').read())"
+      - name: Check live API and authorization
+        run: |
+          python3 - <<'PY'
+          import urllib.request, urllib.error, json
+          base = 'https://roundup-workspace-api.moriarty-soa.workers.dev'
+          def check(path, expected, headers=None):
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(base+path, headers=headers or {}), timeout=20) as response:
+                      status, body = response.status, json.load(response)
+              except urllib.error.HTTPError as error:
+                  status, body = error.code, json.load(error)
+              assert status == expected, (path, status, expected)
+              print(path, status)
+              return body
+          assert check('/v1/health', 200)['status'] == 'ok'
+          check('/v1/me', 401)
+          check('/v1/me', 401, {'Authorization': 'Bearer ru_'+'0'*64})
+          check('/v1/objects', 401)
+          check('/v1/me', 403, {'Origin':'https://invalid.example'})
+          PY
+      - name: Verify remote D1 schema without reading personal data
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          python3 - <<'PY'
+          import os, urllib.request, json
+          base='https://api.cloudflare.com/client/v4/accounts/'+os.environ['CLOUDFLARE_ACCOUNT_ID']+'/d1/database'
+          headers={'Authorization':'Bearer '+os.environ['CLOUDFLARE_API_TOKEN'],'Content-Type':'application/json'}
+          def request(url, data=None):
+              with urllib.request.urlopen(urllib.request.Request(url, headers=headers, data=json.dumps(data).encode() if data else None), timeout=30) as r:
+                  result=json.load(r)
+              assert result['success'], 'Cloudflare request failed'
+              return result['result']
+          dbs=request(base+'?name=roundup-shared')
+          db=next(d for d in dbs if d['name']=='roundup-shared')
+          result=request(base+'/'+db['uuid']+'/query', {'sql':"SELECT name FROM sqlite_master WHERE type='table' AND name IN ('setup_guard','users','api_tokens','objects','object_access','visits','messages','activity')"})
+          names={row['name'] for row in result[0]['results']}
+          assert len(names)==8, 'Expected eight application tables'
+          print('D1 schema: eight expected tables verified')
+          result=request(base+'/'+db['uuid']+'/query', {'sql':"SELECT EXISTS(SELECT 1 FROM setup_guard WHERE id=1) AS initialized"})
+          print('Director setup initialized:', bool(result[0]['results'][0]['initialized']))
+          PY
