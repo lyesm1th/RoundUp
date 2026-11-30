@@ -83,7 +83,7 @@ test("manager object list is filtered in SQL, not only UI", async () => {
   const db = mockDb();
   const result = await jsonResponse(makeRequest("/v1/objects", "GET", undefined, bearer), db);
   assert.equal(result.status, 200);
-  const query = db.calls.find(c => c.sql?.startsWith("SELECT o.* FROM objects o WHERE o.id>?"));
+  const query = db.calls.find(c => c.sql?.startsWith("SELECT o.*,COALESCE(c.stage"));
   assert.ok(query);
   assert.match(query.sql, /EXISTS \(SELECT 1 FROM object_access/);
   assert.deepEqual(query.args.slice(1), ["manager", managerId, managerId]);
@@ -177,4 +177,32 @@ test("manager cannot rename another account",async()=>{
 test("profile name validation rejects blank name",async()=>{
   const result=await jsonResponse(makeRequest("/v1/me","PATCH",{displayName:" "},bearer),mockDb());
   assert.equal(result.status,400);
+});
+
+test("manager cannot plan another manager's visit",async()=>{
+  const db=mockDb(undefined,{visibleObject:{id:validId,status:"pending",created_by:managerId}});
+  const result=await jsonResponse(makeRequest("/v1/objects/"+validId+"/plans","POST",{plannedDate:"2026-12-02",managerId:validId},bearer),db);
+  assert.equal(result.status,403);
+  assert.ok(!db.calls.some(x=>x.sql?.startsWith("INSERT INTO planned_visits")));
+});
+test("manager can plan own visible object; planned and actual visits are separate",async()=>{
+  const db=mockDb(undefined,{visibleObject:{id:validId,status:"pending",created_by:managerId}});
+  const result=await jsonResponse(makeRequest("/v1/objects/"+validId+"/plans","POST",{plannedDate:"2026-12-02",note:"Next visit"},bearer),db);
+  assert.equal(result.status,201);
+  assert.ok(db.calls.some(x=>x.sql?.startsWith("INSERT INTO planned_visits")));
+  assert.ok(!db.calls.some(x=>x.sql?.startsWith("INSERT INTO visits(")));
+});
+test("CRM stage is not an assignment status and requires edit permission",async()=>{
+  const db=mockDb(undefined,{visibleObject:{id:validId,status:"assigned",created_by:"someone"},canEdit:{can_edit:0}});
+  const result=await jsonResponse(makeRequest("/v1/objects/"+validId+"/stage","PATCH",{stage:"completed",expectedRevision:0},bearer),db);
+  assert.equal(result.status,403);
+  assert.ok(!db.calls.some(x=>x.sql?.startsWith("INSERT INTO object_crm")));
+});
+test("calendar query includes object ACL and only personal plans for managers",async()=>{
+  const db=mockDb();
+  const result=await jsonResponse(makeRequest("/v1/plans?month=2026-12","GET",undefined,bearer),db);
+  assert.equal(result.status,200);
+  const q=db.calls.find(x=>x.sql?.includes("FROM planned_visits p JOIN objects"));
+  assert.ok(q.sql.includes("object_access"));
+  assert.deepEqual(q.args,["2026-12-%","","manager",managerId,"manager",managerId,managerId]);
 });
