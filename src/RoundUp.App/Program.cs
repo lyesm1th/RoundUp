@@ -33,6 +33,7 @@ internal static class Program
     [STAThread]
     private static async Task Main()
     {
+        WorkspaceBridge.CaptureLauncherSession();
         foreach (var path in new[]
         {
             Projects, Logs, Path.Combine(Projects, "coverage"),
@@ -48,6 +49,7 @@ internal static class Program
             WriteLog("RoundUp started: direct GeoZamir connection, no HTTP proxy");
             knownChromeIds = Process.GetProcessesByName("chrome").Select(p => p.Id).ToHashSet();
             StartNativeWindow();
+            _ = Task.Run(UpgradeInstalledLauncherAsync);
             _ = Task.Run(InitializeCoreSafelyAsync);
             try { await Task.Delay(Timeout.InfiniteTimeSpan, Stop.Token); }
             catch (OperationCanceledException) { }
@@ -63,6 +65,48 @@ internal static class Program
             catch { }
             WriteLog("RoundUp stopped");
         }
+    }
+
+    // Existing launchers receive the new launcher inside the verified application
+    // archive. Upgrade only the installed app, never an extracted preview folder.
+    private static async Task UpgradeInstalledLauncherAsync()
+    {
+        try
+        {
+            var installed = Path.GetFullPath(Path.Combine(Data, "app")).TrimEnd(Path.DirectorySeparatorChar);
+            var running = Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar);
+            if (!string.Equals(installed, running, StringComparison.OrdinalIgnoreCase)) return;
+            var bundled = Path.Combine(running, "RoundUpLauncher.next.exe");
+            var target = Path.Combine(Data, "RoundUpLauncher.exe");
+            if (!File.Exists(bundled)) return;
+            static byte[] Hash(string path) { using var f = File.OpenRead(path); return SHA256.HashData(f); }
+            if (File.Exists(target) && Hash(bundled).SequenceEqual(Hash(target))) return;
+            var tmp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.Copy(bundled, tmp);
+            try
+            {
+                for (int i = 0; i < 20; i++)
+                {
+                    try
+                    {
+                        if (File.Exists(target))
+                        {
+                            var backup = Path.Combine(Data, "backups", "app", "RoundUpLauncher-before-6.4.0.exe");
+                            Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
+                            if (!File.Exists(backup)) File.Copy(target, backup);
+                        }
+                        File.Move(tmp, target, overwrite:true);
+                        WriteLog("Launcher upgraded from verified app package");
+                        return;
+                    }
+                    catch (IOException) { await Task.Delay(500); }
+                    catch (UnauthorizedAccessException) { await Task.Delay(500); }
+                }
+                WriteLog("Launcher upgrade deferred; close other launcher windows and start RoundUp again.");
+            }
+            finally { if (File.Exists(tmp)) File.Delete(tmp); }
+        }
+        catch (Exception error) { WriteLog("Launcher upgrade nonfatal: " + error.GetType().Name); }
     }
 
     private static async Task InitializeCoreSafelyAsync()

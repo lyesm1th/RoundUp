@@ -20,7 +20,23 @@ internal sealed class WorkspaceBridge
     private readonly CoreWebView2 _web;
     private readonly Action<string> _log;
     private readonly string _tokenFile;
-    private string? _token;
+    private static string? _token;
+    private static bool _sessionInitialized;
+    private static bool _localOnly;
+
+    internal static void CaptureLauncherSession()
+    {
+        var token = Environment.GetEnvironmentVariable("ROUNDUP_SESSION_TOKEN");
+        var local = Environment.GetEnvironmentVariable("ROUNDUP_LOCAL_ONLY") == "1";
+        Environment.SetEnvironmentVariable("ROUNDUP_SESSION_TOKEN", null);
+        Environment.SetEnvironmentVariable("ROUNDUP_LOCAL_ONLY", null);
+        if (IsToken(token) || local)
+        {
+            _token = IsToken(token) ? token : null;
+            _localOnly = local;
+            _sessionInitialized = true;
+        }
+    }
 
     internal WorkspaceBridge(CoreWebView2 web, string dataDirectory, Action<string> log)
     {
@@ -29,7 +45,7 @@ internal sealed class WorkspaceBridge
         string settings = Path.Combine(dataDirectory, "settings");
         Directory.CreateDirectory(settings);
         _tokenFile = Path.Combine(settings, "workspace-token.dat");
-        _token = ReadToken();
+        if (!_sessionInitialized) { _token = ReadToken(); _sessionInitialized = true; }
     }
 
     private string? ReadToken()
@@ -53,15 +69,20 @@ internal sealed class WorkspaceBridge
         token is { Length: 67 } && token.StartsWith("ru_", StringComparison.Ordinal) &&
         token.Skip(3).All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
-    private void SaveToken(string token)
+    private void SaveToken(string token, bool remember = true)
     {
         if (!IsToken(token)) throw new WorkspaceError(400, "Некоректний ключ доступу.");
+        if (!remember)
+        {
+            if (File.Exists(_tokenFile)) File.Delete(_tokenFile);
+            _token = token; _localOnly = false; return;
+        }
         var ciphertext = ProtectedData.Protect(
             Encoding.UTF8.GetBytes(token), Entropy, DataProtectionScope.CurrentUser);
         var tmp = _tokenFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
         File.WriteAllBytes(tmp, ciphertext);
         File.Move(tmp, _tokenFile, overwrite: true);
-        _token = token;
+        _token = token; _localOnly = false;
     }
 
     private static string GetString(JsonElement root, string key)
@@ -106,7 +127,7 @@ internal sealed class WorkspaceBridge
         switch (action)
         {
             case "status":
-                if (_token is null) return new { signedIn = false, url = ApiBase.ToString() };
+                if (_token is null) return new { signedIn = false, localOnly = _localOnly, url = ApiBase.ToString() };
                 try
                 {
                     var me = await ApiAsync("GET", "/v1/me", null, _token, null);
@@ -128,7 +149,8 @@ internal sealed class WorkspaceBridge
                     }
                     var credentials = JsonSerializer.SerializeToElement(new { login = GetString(root, "login"), password = GetString(root, "password") });
                     var result = await ApiAsync("POST", "/v1/login", credentials, null, null);
-                    SaveToken(result.GetProperty("apiToken").GetString() ?? "");
+                    var remember = root.TryGetProperty("remember", out var opt) && opt.ValueKind == JsonValueKind.True;
+                    SaveToken(result.GetProperty("apiToken").GetString() ?? "", remember);
                     return new { signedIn = true, user = result.GetProperty("user") };
                 }
 
@@ -160,7 +182,7 @@ internal sealed class WorkspaceBridge
                 try { if (File.Exists(_tokenFile)) File.Delete(_tokenFile); }
                 catch (IOException) { throw new WorkspaceError(500, "Не вдалося видалити локальний ключ."); }
                 catch (UnauthorizedAccessException) { throw new WorkspaceError(500, "Немає доступу до локального ключа."); }
-                _token = null;
+                _token = null; _localOnly = false;
                 return new { signedIn = false };
 
             case "api":
