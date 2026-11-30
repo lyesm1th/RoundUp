@@ -249,8 +249,8 @@ async function rotateUserToken(db, id) {
 async function listObjects(db, user, url) {
   const after = url.searchParams.get("after") || "";
   if (after && !isId(after)) bad(400, "Некоректний курсор сторінки");
-  const sql = "SELECT o.*,COALESCE(c.stage,'new') AS crm_stage,COALESCE(c.revision,0) AS crm_revision,(SELECT COUNT(*) FROM visits v WHERE v.object_id=o.id) AS visit_count,(SELECT MAX(v.visit_date) FROM visits v WHERE v.object_id=o.id) AS last_visit,r.user_id AS responsible_id,ru.display_name AS responsible_name,ru.active AS responsible_active FROM objects o LEFT JOIN object_crm c ON c.object_id=o.id LEFT JOIN object_responsible r ON r.object_id=o.id LEFT JOIN users ru ON ru.id=r.user_id WHERE o.id>? AND " + objectVisibilitySql() + " ORDER BY o.id LIMIT 201";
-  const { results = [] } = await db.prepare(sql).bind(after, user.role, user.id, user.id).all();
+  const sql = "SELECT o.*,COALESCE(c.stage,'new') AS crm_stage,COALESCE(c.revision,0) AS crm_revision,(SELECT COUNT(*) FROM visits v WHERE v.object_id=o.id) AS visit_count,(SELECT MAX(v.visit_date) FROM visits v WHERE v.object_id=o.id) AS last_visit,r.user_id AS responsible_id,ru.display_name AS responsible_name,ru.active AS responsible_active,CASE WHEN ?='admin' THEN (SELECT group_concat(a.user_id) FROM object_access a WHERE a.object_id=o.id) ELSE NULL END AS assigned_ids FROM objects o LEFT JOIN object_crm c ON c.object_id=o.id LEFT JOIN object_responsible r ON r.object_id=o.id LEFT JOIN users ru ON ru.id=r.user_id WHERE o.id>? AND " + objectVisibilitySql() + " ORDER BY o.id LIMIT 201";
+  const { results = [] } = await db.prepare(sql).bind(user.role,after, user.role, user.id, user.id).all();
   const items = results.slice(0, 200);
   return respond({ objects: items, nextAfter: results.length > 200 ? items[items.length - 1].id : null });
 }
@@ -473,6 +473,126 @@ async function editPlan(db,request,user,id) {
   return respond({planId:id,revision:data.expectedRevision+1,status});
 }
 
+
+function importIds(value) {
+  if (!Array.isArray(value)||value.length>20||value.some(x=>!isId(x))) bad(400,"Некоректні ідентифікатори імпорту");
+  return [...new Set(value)];
+}
+function meters(a,b,c,d) {
+  const rad=Math.PI/180, p=(c-a)*rad, q=(d-b)*rad;
+  const x=Math.sin(p/2)**2+Math.cos(a*rad)*Math.cos(c*rad)*Math.sin(q/2)**2;
+  return 12742000*Math.asin(Math.min(1,Math.sqrt(Math.max(0,x))));
+}
+const normalizedTitle=value=>String(value||"").trim().replace(/\s+/g," ").toLowerCase();
+async function importVisit(db,request,user) {
+  const data=await inputJSON(request), id=requiredId(data.id), proposed=requiredId(data.objectId);
+  const title=str(data.title,160), projectId=str(data.projectId||"default",100), day=data.visitDate;
+  if(title.length<2||!/^[\w.:/-]{1,100}$/.test(projectId)||!validDay(day)) bad(400,"Некоректні дані виїзду");
+  const {lat,lon}=coordinates(data);
+  if(lat===null)bad(400,"Потрібні GPS-координати");
+  const objectIds=importIds(data.objectAliases||[]),visitIds=[...new Set([id,...importIds(data.visitAliases||[])])];
+  const receipt=await db.prepare("SELECT object_id,visit_id FROM import_receipts WHERE id=?").bind(id).first();
+  if(receipt){
+    await visibleObject(db,user,receipt.object_id);
+    return respond({objectId:receipt.object_id,visitId:receipt.visit_id,alreadyExists:true});
+  }
+  const oldVisits=await db.prepare("SELECT id,object_id FROM visits WHERE id IN ("+visitIds.map(()=>"?").join(",")+")").bind(...visitIds).all();
+  const existingVisits=oldVisits.results||[];
+  if(existingVisits.length){
+    const ids=new Set(existingVisits.map(v=>v.object_id));
+    if(ids.size!==1)bad(409,"Потрібно вручну перевірити повторний виїзд");
+    const old=existingVisits[0];
+    await visibleObject(db,user,old.object_id);
+    await db.prepare("INSERT OR IGNORE INTO import_receipts(id,object_id,visit_id,created_at) VALUES(?,?,?,?)").bind(id,old.object_id,old.id,now()).run();
+    return respond({objectId:old.object_id,visitId:old.id,alreadyExists:true});
+  }
+  const candidates=[...new Set([proposed,...objectIds])];
+  const exact=await db.prepare("SELECT o.id FROM objects o WHERE o.id IN ("+candidates.map(()=>"?").join(",")+") AND "+objectVisibilitySql()).bind(...candidates,user.role,user.id,user.id).all();
+  let objectId=null;
+  if((exact.results||[]).length>1)bad(409,"Кілька відповідних об’єктів; потрібна ручна перевірка");
+  if(exact.results?.length===1)objectId=exact.results[0].id;
+  if(!objectId&&!/^(?:об[’\x27]єкт\s*\d+|gps-об[’\x27]єкт)$/i.test(title)){
+    // Generic placeholder names are not reliable identities. Match only a unique named visible site.
+    const pad=12/111000, lonPad=Math.min(180,pad/Math.max(.001,Math.cos(lat*Math.PI/180)));
+    const nearby=await db.prepare("SELECT o.id,o.title,o.lat,o.lon FROM objects o WHERE o.lat BETWEEN ? AND ? AND o.lon BETWEEN ? AND ? AND "+objectVisibilitySql()+" LIMIT 201").bind(lat-pad,lat+pad,lon-lonPad,lon+lonPad,user.role,user.id,user.id).all();
+    if((nearby.results||[]).length>200)bad(409,"Забагато сусідніх точок для автоматичного зіставлення");
+    const matches=(nearby.results||[]).filter(o=>normalizedTitle(o.title)===normalizedTitle(title)&&meters(lat,lon,o.lat,o.lon)<=12);
+    if(matches.length>1)bad(409,"Кілька однакових об’єктів поруч; потрібна ручна перевірка");
+    if(matches.length===1)objectId=matches[0].id;
+  }
+  const date=now(),statements=[],created=!objectId;
+  if(created){
+    objectId=proposed;
+    statements.push(db.prepare("INSERT INTO objects(id,project_id,title,lat,lon,status,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)").bind(objectId,projectId,title,lat,lon,user.role==="manager"?"assigned":"pending",user.id,date,date));
+    if(user.role==="manager"){
+      statements.push(db.prepare("INSERT INTO object_access(object_id,user_id,can_edit,assigned_by,assigned_at) VALUES(?,?,1,?,?)").bind(objectId,user.id,user.id,date));
+      statements.push(db.prepare("INSERT INTO object_responsible(object_id,user_id,assigned_by,updated_at) VALUES(?,?,?,?)").bind(objectId,user.id,user.id,date));
+    }
+    statements.push(db.prepare("INSERT INTO activity(id,object_id,actor_id,kind,created_at) VALUES(?,?,?,'created',?)").bind(randomId(),objectId,user.id,date));
+  }else await editingObject(db,user,objectId);
+  statements.push(db.prepare("INSERT INTO visits(id,object_id,manager_id,visit_date,note,created_at) VALUES(?,?,?,?,?,?)").bind(id,objectId,user.id,day,str(data.note,4000),date));
+  statements.push(db.prepare("INSERT INTO import_receipts(id,object_id,visit_id,created_at) VALUES(?,?,?,?)").bind(id,objectId,id,date));
+  statements.push(db.prepare("INSERT INTO activity(id,object_id,actor_id,kind,created_at) VALUES(?,?,?,'visit_added',?)").bind(randomId(),objectId,user.id,date));
+  try{await db.batch(statements);}
+  catch(error){
+    // A concurrent retry can win. A receipt is safe to return only with current ACL.
+    const prior=await db.prepare("SELECT object_id,visit_id FROM import_receipts WHERE id=?").bind(id).first();
+    if(prior){await visibleObject(db,user,prior.object_id);return respond({objectId:prior.object_id,visitId:prior.visit_id,alreadyExists:true});}
+    throw error;
+  }
+  return respond({objectId,visitId:id,created},201);
+}
+
+
+const FIELD_ORIGIN="https://roundup-field-lyesm1th.pages.dev";
+const MAX_PHOTO=8*1024*1024;
+function photoMime(bytes){
+ if(bytes.length>=3&&bytes[0]===255&&bytes[1]===216&&bytes[2]===255)return "image/jpeg";
+ if(bytes.length>=8&&bytes[0]===137&&bytes[1]===80&&bytes[2]===78&&bytes[3]===71&&bytes[4]===13&&bytes[5]===10&&bytes[6]===26&&bytes[7]===10)return "image/png";
+ if(bytes.length>=12&&String.fromCharCode(...bytes.slice(0,4))==="RIFF"&&String.fromCharCode(...bytes.slice(8,12))==="WEBP")return "image/webp";
+ return null;
+}
+function photoBase64(bytes){
+ let text="";
+ for(let i=0;i<bytes.length;i+=8192)text+=String.fromCharCode(...bytes.subarray(i,i+8192));
+ return btoa(text);
+}
+async function visitPhotos(db,env,request,user,visitId,photoId,method){
+ const visit=await db.prepare("SELECT id,object_id,manager_id FROM visits WHERE id=?").bind(visitId).first();
+ if(!visit)bad(404,"Виїзд не знайдено");
+ await visibleObject(db,user,visit.object_id);
+ if(!env.PHOTOS)bad(503,"Хмарне сховище фотографій ще не підключено");
+ const prefix="visits/"+visit.object_id+"/"+visit.id+"/";
+ if(method==="GET"&&!photoId){
+   const result=await env.PHOTOS.list({prefix,limit:100});
+   return respond({photos:result.objects.map(o=>({id:o.key.slice(prefix.length),size:o.size}))});
+ }
+ const key=prefix+requiredId(photoId);
+ if(method==="PUT"){
+   if(user.role!=="admin"&&visit.manager_id!==user.id)bad(403,"Додавати фото може автор виїзду або керівник");
+   await editingObject(db,user,visit.object_id);
+   if(Number(request.headers.get("content-length")||0)>MAX_PHOTO)bad(413,"Фото більше 8 МБ");
+   if(await env.PHOTOS.head(key))return respond({photoId,alreadyExists:true});
+   const list=await env.PHOTOS.list({prefix,limit:101});
+   if(list.objects.length>=12)bad(400,"До 12 фотографій на один виїзд");
+   const reader=request.body?.getReader();if(!reader)bad(400,"Фото відсутнє");
+   const chunks=[];let length=0;
+   try{for(;;){const {value,done}=await reader.read();if(done)break;length+=value.byteLength;if(length>MAX_PHOTO){await reader.cancel();bad(413,"Фото більше 8 МБ");}chunks.push(value);}}finally{reader.releaseLock();}
+   const bytes=new Uint8Array(length);let offset=0;for(const c of chunks){bytes.set(c,offset);offset+=c.byteLength;}
+   const mime=photoMime(bytes);if(!mime)bad(415,"Підтримуються JPEG, PNG, WebP");
+   await env.PHOTOS.put(key,bytes,{httpMetadata:{contentType:mime},customMetadata:{owner:user.id}});
+   return respond({photoId},201);
+ }
+ if(method==="GET"){
+   const photo=await env.PHOTOS.get(key);if(!photo)bad(404,"Фото не знайдено");
+   if(photo.size>MAX_PHOTO)bad(413,"Фото завелике");
+   const bytes=new Uint8Array(await photo.arrayBuffer()),mime=photoMime(bytes);
+   if(!mime)bad(415,"Непідтримуваний формат фото");
+   return respond({id:photoId,mime,base64:photoBase64(bytes)});
+ }
+ bad(405,"Недозволений метод");
+}
+
 async function route(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.split("/").filter(Boolean);
@@ -481,7 +601,7 @@ async function route(request, env) {
   if (!env.DB) bad(503, "D1 DB не налаштована");
   // Native .NET clients send no Origin. Browser requests are denied unless explicitly configured.
   const origin = request.headers.get("origin");
-  if (origin && origin !== env.ROUNDUP_UI_ORIGIN) bad(403, "Недозволене джерело запиту");
+  if (origin && origin !== env.ROUNDUP_UI_ORIGIN && origin !== FIELD_ORIGIN) bad(403, "Недозволене джерело запиту");
   if (method === "POST" && url.pathname === "/v1/setup") return bootstrap(request, env);
   if (method === "POST" && url.pathname === "/v1/login") return passwordLogin(request,env.DB);
   const db = env.DB, user = await auth(request, db);
@@ -491,6 +611,8 @@ async function route(request, env) {
     await db.prepare("UPDATE api_tokens SET revoked_at=? WHERE token_hash=? AND id IN (SELECT token_id FROM password_sessions)").bind(now(),await tokenHash(token)).run();
     return respond({ok:true});
   }
+  if (method === "POST" && url.pathname === "/v1/import-visit") return importVisit(db,request,user);
+  if(path[0]==="v1"&&path[1]==="visits"&&path[3]==="photos"&&(path.length===4||path.length===5))return visitPhotos(db,env,request,user,requiredId(path[2]),path[4]||null,method);
   if (method === "GET" && url.pathname === "/v1/me") return respond({ user });
   if (method === "PATCH" && url.pathname === "/v1/me") return editProfile(db,request,user,user.id);
   if (path.join("/") === "v1/users") {
@@ -543,7 +665,18 @@ async function route(request, env) {
 }
 export default {
   async fetch(request, env) {
-    try { return await route(request, env); }
-    catch (error) { if (!(error instanceof ApiError)) console.error("RoundUp workspace API error", error); return fail(error); }
+    const field=request.headers.get("origin")===FIELD_ORIGIN;
+    const url=new URL(request.url);
+    const fieldPath=/^\/v1\/(login|me|logout|import-visit)$/.test(url.pathname)||/^\/v1\/visits\/[0-9a-f-]+\/photos(?:\/[0-9a-f-]+)?$/i.test(url.pathname);
+    const cors={"access-control-allow-origin":FIELD_ORIGIN,"access-control-allow-methods":"GET, POST, PUT, OPTIONS","access-control-allow-headers":"Authorization, Content-Type","access-control-max-age":"600","vary":"Origin"};
+    if(field&&request.method==="OPTIONS")return new Response(null,{status:fieldPath?204:403,headers:cors});
+    let response;
+    try {
+      if(field&&!fieldPath)bad(403,"Цей запит недоступний з польового журналу");
+      response=await route(request,env);
+    } catch(error){if(!(error instanceof ApiError))console.error("RoundUp workspace API error",error);response=fail(error);}
+    if(!field)return response;
+    const headers=new Headers(response.headers);for(const [k,v] of Object.entries(cors))headers.set(k,v);
+    return new Response(response.body,{status:response.status,headers});
   }
 };
