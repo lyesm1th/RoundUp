@@ -257,14 +257,26 @@
   }
   async function startNewRoute(){
     if(!state.prepared){toast('Перед новим об’їздом спочатку сформуй архів');return;}
-    if(!confirm('Почати новий об’їзд? Всі поточні об’єкти та фото зникнуть із додатка. Спочатку переконайся, що ZIP уже завантажено або надіслано.'))return;
-    if(!confirm('Остаточне підтвердження: поточний журнал буде очищений. ZIP-копія у вас збережена?'))return;
+    if(!confirm('Почати новий об’їзд? Попередній ZIP із фото залишиться в локальному архіві.'))return;
     try{
+      await store.archive({id:state.meta.id,title:state.meta.title,name:state.prepared.name,file:state.prepared.file,createdAt:new Date().toISOString()});
       await store.clearObjects();
+      void renderLocalArchives();
       state.objects=[];state.meta={id:id(),title:`Об’їзд ${dateTitle()}`,createdAt:new Date().toISOString()};
       els.route.value=state.meta.title;await saveSettings();await resetDraft();invalidateReport();renderObjects();
       window.scrollTo({top:0,behavior:'smooth'});toast('Новий об’їзд створено');
     }catch(err){storageFailure(err);}
+  }
+  async function renderLocalArchives(){
+    const root=document.getElementById("fieldLocalArchives");if(!root)return;
+    try{
+      const records=await store.archives();root.replaceChildren();
+      if(!records.length){root.textContent="Збережених об’їздів поки немає.";return;}
+      for(const record of records.sort((a,b)=>b.createdAt.localeCompare(a.createdAt))){
+        const button=document.createElement("button");button.type="button";button.className="btn btn-soft";
+        button.textContent=record.title+" · ZIP";button.onclick=()=>{const url=URL.createObjectURL(record.file);const link=document.createElement("a");link.href=url;link.download=record.name;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);};root.append(button);
+      }
+    }catch(err){root.textContent="Локальний архів недоступний: "+err.message;}
   }
   function downloadReport(){if(!state.prepared)return;const url=URL.createObjectURL(state.prepared.file);const a=document.createElement('a');a.href=url;a.download=state.prepared.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);toast('ZIP завантажено. Його можна прикріпити в Telegram чи іншому месенджері.');}
   async function shareReport(){
@@ -307,6 +319,7 @@
       els.route.value=state.meta.title;
       if(state.draft?.photos?.length||state.draft?.title||state.draft?.comment)toast('Незавершену чернетку відновлено');
       formFromDraft();renderObjects();
+      void renderLocalArchives();
       if(navigator.storage?.persist)navigator.storage.persist().catch(()=>{});
     }catch(err){state.meta={id:id(),title:`Об'їзд ${dateTitle()}`,createdAt:new Date().toISOString()};els.route.value=state.meta.title;storageFailure(err);renderObjects();}
   }

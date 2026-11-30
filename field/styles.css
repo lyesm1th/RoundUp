@@ -10,3 +10,15 @@
 .ru-field-account input{padding:10px 12px;border:1px solid var(--line);border-radius:9px;min-width:0;font:inherit;width:100%;background:#fff}
 .ru-field-account .field-actions{display:flex;gap:8px;flex-wrap:wrap}
 .ru-field-account .field-error{color:#a5322c}
+
+.field-inbox-bell{border:1px solid #bdeb6b;border-radius:10px;background:#0c292c;color:#fff;padding:9px;font-weight:700}
+.field-inbox-bell[hidden],.field-inbox-banner[hidden]{display:none!important}
+.field-inbox-dialog{width:min(94vw,520px);max-height:85vh;border:0;border-radius:16px;padding:18px;background:#f7f9f5;color:#0c292c;overflow:auto}
+.field-inbox-dialog::backdrop{background:#0c292c99}
+.field-inbox-item{padding:12px;border:1px solid #cfdfd9;border-radius:10px;margin:9px 0;overflow-wrap:anywhere}
+.field-inbox-item.unread{border-left:4px solid #21856d;background:#e9f8ed}
+.field-inbox-item small{display:block;color:#476961;margin:5px 0}
+.field-inbox-item p{white-space:pre-wrap}
+.field-inbox-banner{position:fixed;bottom:16px;left:5vw;width:90vw;z-index:100;background:#0c292c;color:white;padding:13px;border-radius:12px;border:1px solid #bdeb6b}
+.field-local-archive{padding:12px;background:#fff;border-radius:12px;margin:12px 0;color:#0c292c}
+.field-local-archive button{display:block;margin:8px 0;width:100%}

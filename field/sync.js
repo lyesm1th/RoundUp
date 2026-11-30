@@ -150,6 +150,64 @@ async function queueReport(meta,objects){
  showStatus("Звіт надійно збережено у черзі. Передаємо автоматично.");
  void drain();return true;
 }
+
+let mobileActor=null,mobileSeen=new Set(),mobileMessages=new Map(),mobilePlans=[],mobileCursor="",mobileCursorId="",mobileLast=0,mobileFull=0,mobilePlanAt=0,mobileBusy=false,mobileDialog=null,mobileContent=null;
+const mobileDay=()=>new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,10);
+function mobileItems(){return [...mobilePlans.map(p=>({...p,kind:"plan",key:"plan:"+p.id+":"+p.planned_date+":"+p.revision})),...Array.from(mobileMessages.values()).sort((a,b)=>b.created_at.localeCompare(a.created_at)).map(m=>({...m,kind:"message",key:"msg:"+m.id}))];}
+function resetMobileInbox(){mobileActor=null;mobileSeen=new Set();mobileMessages.clear();mobilePlans=[];mobileCursor=mobileCursorId="";mobileLast=mobileFull=mobilePlanAt=0;if(mobileDialog?.open)mobileDialog.close();const banner=document.getElementById("fieldInboxBanner");if(banner)banner.hidden=true;paintMobileBell();}
+function paintMobileBell(){const bell=document.getElementById("fieldInboxBtn");if(!bell)return;bell.hidden=!user;const n=mobileItems().filter(x=>!mobileSeen.has(x.key)).length;bell.textContent="🔔"+(n?" "+n:"");bell.setAttribute("aria-label","Сповіщення"+(n?", непрочитаних: "+n:""));}
+function mobileRead(keys){for(const key of keys)mobileSeen.add(key);try{localStorage.setItem("roundup-inbox-"+mobileActor,JSON.stringify(Array.from(mobileSeen).slice(-2000)));}catch{}paintMobileBell();}
+function mobileButton(label,fn){const b=el("button",label,"btn btn-soft");b.type="button";b.onclick=fn;return b;}
+function renderMobileInbox(){
+ if(!mobileContent||!mobileDialog?.open||mobileContent.dataset.view!=="inbox")return;
+ mobileContent.replaceChildren(mobileButton("Позначити всі прочитаними",()=>{mobileRead(mobileItems().map(x=>x.key));renderMobileInbox();}));
+ const items=mobileItems();
+ if(!items.length)mobileContent.append(el("p","Немає нових повідомлень або найближчих виїздів."));
+ for(const item of items){
+  const card=el("article",undefined,"field-inbox-item"+(mobileSeen.has(item.key)?"":" unread"));
+  card.append(el("strong",item.title),el("small",item.kind==="plan"?(item.planned_date<mobileDay()?"Прострочено":item.planned_date===mobileDay()?"Сьогодні":"Завтра")+" · "+item.planned_date+" · "+item.manager_name:"💬 "+(item.sender_name||"Колега")+" · "+new Date(item.created_at).toLocaleString("uk-UA")),el("p",item.kind==="plan"?item.note||"Запланований виїзд":item.body));
+  card.append(mobileButton("Відкрити чат",()=>{mobileRead([item.key]);void openMobileChat(item);}),mobileButton("Прочитано",()=>{mobileRead([item.key]);renderMobileInbox();}));mobileContent.append(card);
+ }
+}
+async function openMobileChat(item){
+ const actor=user?.id,session=token;mobileContent.dataset.view="chat";mobileContent.replaceChildren(mobileButton("← Сповіщення",()=>{mobileContent.dataset.view="inbox";renderMobileInbox();}),el("h3",item.title));
+ const messages=el("div"),reply=el("textarea");reply.placeholder="Коментар до об’єкта";reply.maxLength=4000;mobileContent.append(messages,reply);
+ async function refresh(){const r=await call("/v1/objects/"+item.object_id+"/messages","GET",null,session);if(user?.id!==actor||!mobileContent.contains(messages))return;messages.replaceChildren();for(const msg of r.messages||[]){const line=el("article",undefined,"field-inbox-item");line.append(el("strong",msg.sender_name),el("p",msg.body));messages.append(line);}}
+ const send=mobileButton("Надіслати",async()=>{if(!reply.value.trim())return;send.disabled=true;try{await call("/v1/objects/"+item.object_id+"/messages","POST",{body:reply.value},session);reply.value="";await refresh();}catch(e){messages.append(el("p",e.message));}finally{send.disabled=false;}});
+ mobileContent.append(send,mobileButton("Оновити чат",()=>void refresh().catch(e=>messages.append(el("p",e.message)))));try{await refresh();}catch(e){messages.append(el("p",e.message));}
+}
+async function pollMobileInbox(force=false){
+ if(!user||!token){if(mobileActor)resetMobileInbox();return;}
+ if(mobileBusy||!navigator.onLine||(!force&&Date.now()-mobileLast<(document.hidden?60000:20000)))return;
+ const actor=user.id,session=token;mobileBusy=true;mobileLast=Date.now();
+ try{
+  if(mobileActor!==actor){mobileActor=actor;mobileSeen=new Set();mobileMessages.clear();mobilePlans=[];mobileCursor=mobileCursorId="";mobileFull=mobilePlanAt=0;try{mobileSeen=new Set(JSON.parse(localStorage.getItem("roundup-inbox-"+actor)||"[]"));}catch{}}
+  const full=!mobileFull||Date.now()-mobileFull>300000,plans=force||Date.now()-mobilePlanAt>180000;
+  const old=new Set(mobileItems().map(x=>x.key));let after=full?new Date(Date.now()-7*86400000).toISOString():mobileCursor,afterId=full?"":mobileCursorId;
+  const collected=[];
+  for(let i=0;i<5;i++){
+   let path="/v1/notifications?after="+encodeURIComponent(after)+(afterId?"&afterId="+encodeURIComponent(afterId):"");
+   if(plans&&i===0)path+="&reminders=1&day="+mobileDay();
+   const r=await call(path,"GET",null,session);if(user?.id!==actor||token!==session)return;
+   if(Array.isArray(r.reminders)){mobilePlans=r.reminders;mobilePlanAt=Date.now();}
+   collected.push(...(r.notifications||[]));after=r.nextAfter||after;afterId=r.nextAfterId||afterId;if((r.notifications||[]).length<100)break;
+  }
+  if(full){mobileMessages.clear();mobileFull=Date.now();}
+  for(const msg of collected)mobileMessages.set(msg.id,msg);
+  for(const [id,msg] of mobileMessages)if(Date.parse(msg.created_at)<Date.now()-7*86400000)mobileMessages.delete(id);
+  mobileCursor=after;mobileCursorId=afterId;paintMobileBell();renderMobileInbox();
+  const count=mobileItems().filter(x=>!old.has(x.key)&&!mobileSeen.has(x.key)).length;
+  if(count){const banner=document.getElementById("fieldInboxBanner");banner.textContent="🔔 Нові сповіщення: "+count;banner.hidden=false;}
+ }catch(e){if(e.status===401){user=null;token=null;resetMobileInbox();render();}else if(e.status===403){resetMobileInbox();}}finally{mobileBusy=false;}
+}
+function initMobileInbox(){
+ const bell=document.getElementById("fieldInboxBtn");if(!bell)return;
+ mobileDialog=el("dialog",undefined,"field-inbox-dialog");mobileDialog.append(el("h2","Сповіщення"),mobileButton("Закрити",()=>mobileDialog.close()));mobileContent=el("div");mobileDialog.append(mobileContent);document.body.append(mobileDialog);
+ const banner=el("button","", "field-inbox-banner");banner.id="fieldInboxBanner";banner.hidden=true;banner.type="button";document.body.append(banner);
+ const open=()=>{banner.hidden=true;mobileContent.dataset.view="inbox";if(!mobileDialog.open)mobileDialog.showModal();renderMobileInbox();void pollMobileInbox(true);};
+ bell.onclick=open;banner.onclick=open;paintMobileBell();setInterval(()=>void pollMobileInbox(),10000);document.addEventListener("visibilitychange",()=>{if(!document.hidden)void pollMobileInbox(true);});
+}
+
 function init(){
  if(initialized)return;account=document.getElementById("roundupAccount");if(!account)return;initialized=true;
  account.append(el("h2","Спільне середовище RoundUp"));actorLine=el("p");account.append(actorLine);
@@ -161,7 +219,7 @@ function init(){
  actions=el("div",undefined,"field-actions");const retry=el("button","Синхронізувати зараз","btn btn-soft");retry.type="button";retry.onclick=()=>void drain(true);
  const logout=el("button","Вийти","btn btn-outline");logout.type="button";logout.onclick=async()=>{
   if(busy){showStatus("Спочатку заверши поточну передачу або дочекайся повідомлення про помилку.");return;}
-  const session=token;user=null;token=null;render();showStatus("Вийшли. Незавершені звіти залишились у черзі свого акаунта.");
+  const session=token;user=null;token=null;resetMobileInbox();render();showStatus("Вийшли. Незавершені звіти залишились у черзі свого акаунта.");
   if(session)try{await call("/v1/logout","POST",null,session);}catch{}
  };
  actions.append(retry,logout);account.append(actions);
@@ -170,12 +228,12 @@ function init(){
   e.preventDefault();sign.disabled=true;showStatus("Авторизація…");
   try{
    const r=await call("/v1/login","POST",{login:username.value.trim(),password:password.value},null);
-   password.value="";token=r.apiToken;user=r.user;render();
+   password.value="";token=r.apiToken;user=r.user;render();paintMobileBell();void pollMobileInbox(true);
    const count=await pendingCount();showStatus(count?"Незавершених точок у черзі: "+count:"Увійшли. Готові звіти синхронізуватимуться автоматично.");
    void drain();
   }catch(error){showStatus(error.message,true);}finally{sign.disabled=false;}
  };
- render();window.addEventListener("online",()=>void drain(true));setInterval(()=>{if(lastCount>0)void drain();},60000);
+ initMobileInbox();render();window.addEventListener("online",()=>void drain(true));setInterval(()=>{if(lastCount>0)void drain();},60000);
 }
 window.RoundUpFieldSync={init,queueReport};
 })();

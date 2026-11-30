@@ -280,7 +280,7 @@ jobs:
           with (root/m['archive']).open('rb') as f:
               assert hashlib.file_digest(f,'sha256').hexdigest()==m['sha256'].lower()
           PY
-          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Економний режим" --notes "Захищений локальний кеш фотографій, рідші фонові запити, обмеження R2 для RoundUp 8 ГБ з чергою при досягненні ліміту, стиснення хмарних копій польових фото без зміни ZIP. Наявні дані та фото збережено."
+          gh release create "$tag" release/RoundUp-App-win-x64.zip release/roundup-update.json release/RoundUpLauncher.exe release/RoundUpSetup-win-x64.exe --draft --target "$GITHUB_SHA" --title "RoundUp ${tag#v} — Сповіщення та локальні архіви" --notes "Центр сповіщень Windows і мобільного журналу, повідомлення кожні 20 секунд у активній програмі, нагадування про виїзди, локальний кеш без автоочищення, архів ZIP на телефоні, іконка встановленого журналу. Ліміт R2 збережено."
           gh release edit "$tag" --draft=false --latest
 
   ui-only:

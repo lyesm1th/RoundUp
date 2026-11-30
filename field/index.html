@@ -8,7 +8,7 @@
   <meta name="description" content="Польовий журнал об'їзду об'єктів: фото, GPS, коментарі та ZIP-звіти.">
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
-  <link rel="apple-touch-icon" href="./icons/icon.svg">
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png">
   <link rel="stylesheet" href="./styles.css">
   <title>ОБ'ЇЗД | Польовий журнал</title>
 </head>
@@ -22,6 +22,7 @@
           </div>
           <div><strong>ОБ'ЇЗД</strong><span>польовий журнал</span></div>
         </div>
+        <button id="fieldInboxBtn" class="field-inbox-bell" type="button" aria-label="Сповіщення" hidden>🔔</button>
         <span id="networkStatus" class="net-chip"><span class="net-dot"></span> На зв’язку</span>
       </div>
       <div class="hero-content">
@@ -44,6 +45,7 @@
     </header>
 
     <main>
+      <details class="panel field-local-archive"><summary>Локальний архів об’їздів</summary><div id="fieldLocalArchives"></div></details>
       <section class="panel ru-field-account" id="roundupAccount" aria-label="Спільна база RoundUp"></section>
       <section class="capture-section" id="captureSection" aria-labelledby="captureTitle">
         <div class="section-heading">
