@@ -27,9 +27,9 @@ internal sealed class WorkspaceBridge
     private static readonly object QueueLock = new();
     private static readonly byte[] PhotoEntropy = Encoding.UTF8.GetBytes("RoundUp.Workspace.PhotoCache.v1");
     private static readonly Dictionary<string,DateTime> PhotoGrants = new();
-    private static DateTime _lastCachePrune = DateTime.MinValue;
+    private static System.Windows.Forms.NotifyIcon? _notificationIcon;
     private static readonly object PhotoLock = new();
-    private const long PhotoCacheLimit = 512L * 1024 * 1024;
+
     private static readonly byte[] QueueEntropy = Encoding.UTF8.GetBytes("RoundUp.Workspace.ImportQueue.v1");
 
     internal static bool HasStartupSession => _sessionInitialized;
@@ -207,6 +207,37 @@ internal sealed class WorkspaceBridge
                 lock (PhotoLock) PhotoGrants.Clear();
                 return new { signedIn = false };
 
+            case "inboxRead":
+            case "inboxWrite":
+            case "inboxAlert":
+            {
+                if (_token is null || !Guid.TryParseExact(_actorId,"D",out var accountId))
+                    throw new WorkspaceError(401,"Спочатку увійдіть.");
+                var directory = Path.Combine(Path.GetDirectoryName(_tokenFile)!, "inbox", accountId.ToString("D"));
+                Directory.CreateDirectory(directory);
+                var file = Path.Combine(directory,"read.dat");
+                if (action=="inboxRead")
+                {
+                    try { if(File.Exists(file)){using var d=JsonDocument.Parse(ProtectedData.Unprotect(File.ReadAllBytes(file),PhotoEntropy,DataProtectionScope.CurrentUser));return d.RootElement.Clone();} }catch{}
+                    return new { seen = Array.Empty<string>() };
+                }
+                if(action=="inboxWrite")
+                {
+                    if(!root.TryGetProperty("seen",out var seen)||seen.ValueKind!=JsonValueKind.Array||seen.GetArrayLength()>2000)
+                        throw new WorkspaceError(400,"Некоректний стан сповіщень.");
+                    var bytes=JsonSerializer.SerializeToUtf8Bytes(new{seen});
+                    if(bytes.Length>256*1024)throw new WorkspaceError(400,"Забагато сповіщень.");
+                    var temp=file+"."+Guid.NewGuid().ToString("N")+".tmp";
+                    try{File.WriteAllBytes(temp,ProtectedData.Protect(bytes,PhotoEntropy,DataProtectionScope.CurrentUser));File.Move(temp,file,true);}
+                    finally{if(File.Exists(temp))File.Delete(temp);}
+                    return new {ok=true};
+                }
+                if(_notificationIcon is null)
+                    _notificationIcon=new System.Windows.Forms.NotifyIcon{Icon=System.Drawing.SystemIcons.Information,Text="RoundUp",Visible=true};
+                _notificationIcon.ShowBalloonTip(5000,"RoundUp","Нові повідомлення або нагадування. Відкрийте дзвіночок у RoundUp.",System.Windows.Forms.ToolTipIcon.Info);
+                return new {ok=true};
+            }
+
             case "queuePut":
             case "queueRead":
             case "queueAck":
@@ -380,27 +411,10 @@ internal sealed class WorkspaceBridge
                     finally{if(File.Exists(temp))File.Delete(temp);}
                 }
             }finally{CryptographicOperations.ZeroMemory(bytes);}
-            PrunePhotos();
+
         }catch{ /* Full disk or cache failure does not prevent viewing authorized photos. */ }
         return result;
     }
-    private void PrunePhotos()
-    {
-        lock(PhotoLock)
-        {
-            if(DateTime.UtcNow-_lastCachePrune<TimeSpan.FromMinutes(2))return;
-            _lastCachePrune=DateTime.UtcNow;
-            var files=new DirectoryInfo(PhotoRoot).EnumerateFiles("*.dat",SearchOption.AllDirectories)
-                .OrderBy(f=>f.LastAccessTimeUtc).ToArray();
-            long size=files.Sum(f=>f.Length);
-            foreach(var file in files)
-            {
-                if(size<=PhotoCacheLimit)break;
-                try{long length=file.Length;file.Delete();size-=length;}catch{}
-            }
-        }
-    }
-
     private static async Task<JsonElement> ApiAsync(
         string method, string path, JsonElement? body, string? token, string? setupSecret)
     {

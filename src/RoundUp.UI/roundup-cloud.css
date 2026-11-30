@@ -146,3 +146,11 @@
 .ru-cloud-photo-label{font-size:11px;color:#42746a;font-weight:700}
 .ru-cloud-visit-route{font-size:12px;color:#67828b;overflow-wrap:anywhere;margin:6px 0}
 .ru-cloud-photo-card [hidden]{display:none!important}
+
+.ru-inbox-bell{position:relative;padding:7px 11px;border:1px solid #cddfe0;border-radius:9px;background:white;color:#163d40;font:700 14px "Segoe UI",sans-serif}
+.ru-inbox-bell[hidden]{display:none!important}
+.ru-inbox-bell.has-unread{background:#d5f4e4;border-color:#3b9b83}
+.ru-inbox-card{border:1px solid #dce7e8;border-radius:10px;padding:12px;margin:8px 0;background:white;overflow-wrap:anywhere}
+.ru-inbox-card.unread{border-left:4px solid #169b7d;background:#f0faf5}
+.ru-inbox-card small{display:block;margin:5px 0;color:#53777a}
+.ru-inbox-card p{white-space:pre-wrap}

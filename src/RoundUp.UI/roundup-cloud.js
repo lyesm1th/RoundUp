@@ -78,6 +78,68 @@
   const help = document.getElementById("helpBtn");
   (help || tools.lastElementChild).insertAdjacentElement("afterend", trigger);
 
+  const bell=btn("🔔",()=>void showInbox());bell.className="ru-inbox-bell";bell.id="roundupInboxBtn";bell.hidden=true;bell.setAttribute("aria-label","Сповіщення");
+  trigger.insertAdjacentElement("afterend",bell);
+  let inboxActor=null,inboxSeen=new Set(),inboxItems=new Map(),inboxReminders=[],inboxReady=false,inboxAt=0,inboxFullAt=0,inboxPlanAt=0,inboxView=null;
+  let inboxCursor="",inboxCursorId="",inboxBusy=false;
+  const inboxDay=()=>formDate();
+  function inboxKey(p){return "plan:"+p.id+":"+p.planned_date+":"+p.revision;}
+  function inboxAll(){return [...inboxReminders.map(p=>({...p,key:inboxKey(p),kind:"plan"})),...Array.from(inboxItems.values()).sort((a,b)=>b.created_at.localeCompare(a.created_at)).map(m=>({...m,key:"msg:"+m.id,kind:"message"}))];}
+  function resetInbox(){inboxActor=null;inboxSeen=new Set();inboxItems.clear();inboxReminders=[];inboxReady=false;inboxAt=inboxFullAt=inboxPlanAt=0;inboxCursor=inboxCursorId="";inboxView=null;bell.hidden=true;}
+  function paintBell(){bell.hidden=!state.user;const n=inboxAll().filter(x=>!inboxSeen.has(x.key)).length;bell.textContent="🔔"+(n?" "+n:"");bell.setAttribute("aria-label","Сповіщення"+(n?", непрочитаних: "+n:""));bell.classList.toggle("has-unread",n>0);}
+  async function markInbox(keys){for(const key of keys)inboxSeen.add(key);paintBell();paintInbox();try{await request("inboxWrite",{seen:Array.from(inboxSeen).slice(-2000)});}catch{}}
+  function paintInbox(){
+    if(!inboxView||!panel.contains(inboxView))return;
+    inboxView.replaceChildren();
+    const items=inboxAll();
+    if(!items.length)inboxView.append(el("p","ru-cloud-muted","Нових повідомлень та найближчих виїздів немає."));
+    for(const item of items){
+      const unread=!inboxSeen.has(item.key),card=el("article","ru-inbox-card"+(unread?" unread":""));
+      const when=item.kind==="plan"?(item.planned_date<inboxDay()?"Прострочено":item.planned_date===inboxDay()?"Сьогодні":"Завтра")+" · "+item.planned_date:new Date(item.created_at).toLocaleString("uk-UA");
+      card.append(el("strong","",item.title),el("small","",(item.kind==="plan"?"📅 "+when+" · "+item.manager_name:"💬 "+(item.sender_name||"Колега")+" · "+when)),el("p","",item.kind==="plan"?item.note||"Запланований виїзд":item.body));
+      card.append(btn("Відкрити "+(item.kind==="plan"?"планування":"чат"),async()=>{
+        await markInbox([item.key]);if(!state.objects.some(o=>o.id===item.object_id))await loadObjects();
+        state.objectTab=item.kind==="plan"?"plans":"chat";
+        if(item.kind==="plan")state.calendarMonth=item.planned_date.slice(0,7);
+        openObject(item.object_id,false);
+      }));
+      if(unread)card.append(btn("Прочитано",()=>void markInbox([item.key])));inboxView.append(card);
+    }
+  }
+  async function showInbox(){
+    if(!state.user){openPanel();return;}
+    state.selected=null;if(!state.opened){state.opened=true;document.body.append(shade);}
+    panel.replaceChildren();heading("Сповіщення");panel.append(btn("← До об'єктів",renderSignedIn),btn("Позначити всі прочитаними",()=>void markInbox(inboxAll().map(x=>x.key))),btn("Оновити",()=>void pollInbox(true)));
+    inboxView=el("div","ru-inbox-list");panel.append(inboxView);paintInbox();await pollInbox(true);
+  }
+  async function pollInbox(force=false){
+    if(!state.user){if(inboxActor)resetInbox();return;}
+    if(inboxBusy||(!force&&Date.now()-inboxAt<(document.hidden?60000:20000)))return;
+    const actor=state.user.id;inboxBusy=true;inboxAt=Date.now();
+    try{
+      if(inboxActor!==actor){const view=inboxView;resetInbox();inboxView=view;inboxActor=actor;const saved=await request("inboxRead").catch(()=>({seen:[]}));if(state.user?.id!==actor)return;inboxSeen=new Set(saved.seen||[]);}
+      const first=!inboxReady,full=first||Date.now()-inboxFullAt>300000,plans=first||force||Date.now()-inboxPlanAt>180000;
+      const old=new Set(inboxAll().map(x=>x.key));
+      let after=full?new Date(Date.now()-7*86400000).toISOString():inboxCursor,afterId=full?"":inboxCursorId;
+      const collected=[];
+      for(let page=0;page<5;page++){
+        let path="/v1/notifications?after="+encodeURIComponent(after)+(afterId?"&afterId="+encodeURIComponent(afterId):"");
+        if(plans&&page===0)path+="&reminders=1&day="+inboxDay();
+        const response=await api("GET",path);if(state.user?.id!==actor)return;
+        if(Array.isArray(response.reminders)){inboxReminders=response.reminders;inboxPlanAt=Date.now();}
+        collected.push(...(response.notifications||[]));after=response.nextAfter||after;afterId=response.nextAfterId||afterId;
+        if((response.notifications||[]).length<100)break;
+      }
+      if(full){inboxItems.clear();inboxFullAt=Date.now();}
+      for(const message of collected)inboxItems.set(message.id,message);
+      for(const [id,message] of inboxItems)if(Date.parse(message.created_at)<Date.now()-7*86400000)inboxItems.delete(id);
+      inboxCursor=after;inboxCursorId=afterId;inboxReady=true;paintBell();paintInbox();
+      const fresh=inboxAll().filter(x=>!old.has(x.key)&&!inboxSeen.has(x.key));
+      if(fresh.length){notice("Нові сповіщення: "+fresh.length);void request("inboxAlert").catch(()=>{});}
+      const chat=panel.querySelector(".ru-cloud-messages");if(chat&&state.selected&&collected.some(x=>x.object_id===state.selected&&!old.has("msg:"+x.id)))await refreshChat(state.selected,chat);
+    }catch(error){if(error.status===401||error.status===403)resetInbox();}
+    finally{inboxBusy=false;}
+  }
   const shade = el("div", "ru-cloud-backdrop");
   const panel = el("section", "ru-cloud-panel");
   panel.setAttribute("role", "dialog");
@@ -91,7 +153,7 @@
   function heading(subtitle = "") {
     const objectView=subtitle==="Картка об’єкта" || subtitle==="Картка об'єкта";
     shade.classList.toggle("ru-cloud-object-window",objectView);
-    panel.classList.toggle("ru-cloud-wide",["Дашборд команди","Календар виїздів"].includes(subtitle));
+    panel.classList.toggle("ru-cloud-wide",["Дашборд команди","Календар виїздів","Сповіщення"].includes(subtitle));
     const top = el("div", "ru-cloud-top");
     const title = el("div", "");
     title.append(el("span", "ru-cloud-eyebrow", "ROUNDUP · СПІЛЬНА РОБОТА"));
@@ -122,7 +184,7 @@
       const result = await request("login", { login: username.input.value.trim(), password: password.input.value, remember:rememberCheck.checked });
       state.user = result.user;
       password.input.value = "";
-      await loadObjects();void drainQueue();
+      await loadObjects();void drainQueue();void pollInbox(true);
       renderSignedIn();
     }), "is-primary");
     panel.append(login);
@@ -162,7 +224,7 @@
     if(!actorId) return;
     const current=(await api("GET","/v1/me")).user;
     if(state.user?.id!==actorId) return;
-    state.user=current;
+    state.user=current;paintBell();
     let after = "", combined = [];
     for (let page = 0; page < 10; page++) {
       const data = await api("GET", "/v1/objects" + (after ? "?after=" + encodeURIComponent(after) : ""));
@@ -189,7 +251,7 @@
       (state.user?.role === "admin" ? " · Керівник" : " · Менеджер")));
     row.append(btn("Вийти", () => busy(row.lastElementChild, async () => {
       await request("logout");
-      state.user = null; queuedCount=0; syncError="";
+      state.user = null;resetInbox(); queuedCount=0; syncError="";
       state.objects = []; state.users=[]; state.routeIds=[];
       state.selected = null;
       syncPins();
@@ -200,7 +262,7 @@
     controls.append(btn("↻ Оновити", () => busy(controls.firstElementChild, async () => {
       await loadObjects(); renderSignedIn(); notice("Дані синхронізовано.");
     })));
-    controls.append(btn("Дашборд", showDashboard),btn("Календар", showCalendar),btn("Маршрут",showRoute));
+    controls.append(btn("🔔 Сповіщення",showInbox),btn("Дашборд", showDashboard),btn("Календар", showCalendar),btn("Маршрут",showRoute));
     controls.append(btn("+ Об'єкт", () => showCreateObject(), "is-primary"));
     const upload = btn("↑ Локальні точки", () => busy(upload, publishLocalPoints));
     controls.append(upload);
@@ -888,7 +950,7 @@
     void request("status").then(async response => {
       state.user = response.signedIn ? response.user : null;
       if (!state.user) { renderSignedOut(response.expired); return; }
-      await loadObjects();void drainQueue(); renderSignedIn();
+      await loadObjects();void drainQueue();void pollInbox(true); renderSignedIn();
     }).catch(error => { renderSignedOut(); notice(error.message, true); });
   }
 
@@ -981,7 +1043,7 @@
     void request("status").then(async response => {
       if (response.signedIn) {
         state.user = response.user;
-        await loadObjects();void drainQueue();
+        await loadObjects();void drainQueue();void pollInbox(true);
       } else if(!response.localOnly) openPanel();
     }).catch(() => { /* an unavailable cloud never blocks original RoundUp startup */ });
   }
@@ -1000,25 +1062,7 @@
     finally { refreshingObjects = false; }
   }, 30000);
 
-  // Poll notifications only after login; reduce background requests.
-  let lastNotificationPoll=0;
-  setInterval(async () => {
-    if (!state.user || state.polling || Date.now()-lastNotificationPoll<(document.hidden?300000:90000)) return;
-    lastNotificationPoll=Date.now();state.polling = true;
-    try {
-      let path = "/v1/notifications?after=" + encodeURIComponent(state.notificationAfter);
-      if (state.notificationAfterId) path += "&afterId=" + encodeURIComponent(state.notificationAfterId);
-      const response = await api("GET", path);
-      state.notificationAfter = response.nextAfter || state.notificationAfter;
-      state.notificationAfterId = response.nextAfterId || state.notificationAfterId;
-      if (response.notifications?.length) {
-        state.notifyCount += response.notifications.length;
-        trigger.textContent = "☁ Спільне середовище (" + state.notifyCount + ")";
-        notice("Нові повідомлення: " + response.notifications.length);
-        const chat=panel.querySelector(".ru-cloud-messages");
-        if(state.opened&&chat&&state.selected&&response.notifications.some(n=>n.object_id===state.selected)) await refreshChat(state.selected,chat);
-      }
-    } catch (_) { /* connection can be offline; local interpreter remains usable */ }
-    finally { state.polling = false; }
-  }, 30000);
+  setInterval(()=>void pollInbox(),10000);
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden)void pollInbox(true);});
+  window.addEventListener("online",()=>void pollInbox(true));
 })();

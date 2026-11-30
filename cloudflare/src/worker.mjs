@@ -385,9 +385,17 @@ async function listNotifications(db, user, url) {
   if (Number.isNaN(Date.parse(after))) bad(400, "Некоректна дата");
   const afterId = url.searchParams.get("afterId") || "";
   if (afterId && !isId(afterId)) bad(400, "Некоректний курсор сповіщень");
-  const sql = "SELECT m.id,m.object_id,m.sender_id,m.body,m.created_at,o.title FROM messages m JOIN objects o ON o.id=m.object_id WHERE (m.created_at>? OR (m.created_at=? AND m.id>?)) AND m.sender_id<>? AND " + objectVisibilitySql() + " ORDER BY m.created_at,m.id LIMIT 100";
+  const sql = "SELECT m.id,m.object_id,m.sender_id,m.body,m.created_at,o.title,u.display_name AS sender_name FROM messages m JOIN objects o ON o.id=m.object_id JOIN users u ON u.id=m.sender_id WHERE (m.created_at>? OR (m.created_at=? AND m.id>?)) AND m.sender_id<>? AND " + objectVisibilitySql() + " ORDER BY m.created_at,m.id LIMIT 100";
   const { results = [] } = await db.prepare(sql).bind(after, after, afterId, user.id, user.role, user.id, user.id).all();
-  return respond({ notifications: results, nextAfter: results.length ? results[results.length - 1].created_at : after, nextAfterId: results.length ? results[results.length - 1].id : afterId });
+  let reminders;
+  if(url.searchParams.get("reminders")==="1"){
+    const day=url.searchParams.get("day")||new Date().toISOString().slice(0,10);
+    if(!validDay(day))bad(400,"Некоректна дата нагадувань");
+    const tomorrow=new Date(Date.parse(day+"T00:00:00Z")+DAY_MS).toISOString().slice(0,10);
+    const query="SELECT p.id,p.object_id,p.planned_date,p.note,p.revision,u.display_name AS manager_name,o.title FROM planned_visits p JOIN objects o ON o.id=p.object_id JOIN users u ON u.id=p.manager_id WHERE p.status='planned' AND p.planned_date<=? AND (?='admin' OR p.manager_id=?) AND "+objectVisibilitySql()+" ORDER BY p.planned_date,p.id LIMIT 100";
+    reminders=(await db.prepare(query).bind(tomorrow,user.role,user.id,user.role,user.id,user.id).all()).results||[];
+  }
+  return respond({ notifications: results, reminders, nextAfter: results.length ? results[results.length - 1].created_at : after, nextAfterId: results.length ? results[results.length - 1].id : afterId });
 }
 async function listActivity(db, id) {
   const { results = [] } = await db.prepare("SELECT a.id,a.kind,a.actor_id,a.created_at,u.display_name AS actor_name FROM activity a JOIN users u ON u.id=a.actor_id WHERE a.object_id=? ORDER BY a.created_at DESC LIMIT 200").bind(id).all();
@@ -707,12 +715,13 @@ export default {
     const requestOrigin=request.headers.get("origin");
     const field=FIELD_ORIGINS.has(requestOrigin);
     const url=new URL(request.url);
-    const fieldPath=/^\/v1\/(login|me|logout|import-visit)$/.test(url.pathname)||/^\/v1\/visits\/[0-9a-f-]+\/photos(?:\/[0-9a-f-]+)?$/i.test(url.pathname);
+    const fieldPath=/^\/v1\/(login|me|logout|import-visit|notifications)$/.test(url.pathname)||/^\/v1\/visits\/[0-9a-f-]+\/photos(?:\/[0-9a-f-]+)?$/i.test(url.pathname);
+    const fieldChat=/^\/v1\/objects\/[0-9a-f-]+\/messages$/i.test(url.pathname);
     const cors={"access-control-allow-origin":requestOrigin || "null","access-control-allow-methods":"GET, POST, PUT, OPTIONS","access-control-allow-headers":"Authorization, Content-Type","access-control-max-age":"600","vary":"Origin"};
-    if(field&&request.method==="OPTIONS")return new Response(null,{status:fieldPath?204:403,headers:cors});
+    if(field&&request.method==="OPTIONS")return new Response(null,{status:fieldPath||fieldChat?204:403,headers:cors});
     let response;
     try {
-      if(field&&!fieldPath)bad(403,"Цей запит недоступний з польового журналу");
+      if(field&&!fieldPath&&!fieldChat)bad(403,"Цей запит недоступний з польового журналу");
       response=await route(request,env);
     } catch(error){if(!(error instanceof ApiError))console.error("RoundUp workspace API error",error);response=fail(error);}
     if(!field)return response;
