@@ -544,7 +544,7 @@ async function importVisit(db,request,user) {
 }
 
 
-const FIELD_ORIGIN="https://roundup-field-lyesm1th.pages.dev";
+const FIELD_ORIGINS=new Set(["https://roundup-field-lyesm1th.pages.dev","https://roundup-field.moriarty-soa.workers.dev"]);
 const MAX_PHOTO=8*1024*1024;
 function photoMime(bytes){
  if(bytes.length>=3&&bytes[0]===255&&bytes[1]===216&&bytes[2]===255)return "image/jpeg";
@@ -601,7 +601,7 @@ async function route(request, env) {
   if (!env.DB) bad(503, "D1 DB не налаштована");
   // Native .NET clients send no Origin. Browser requests are denied unless explicitly configured.
   const origin = request.headers.get("origin");
-  if (origin && origin !== env.ROUNDUP_UI_ORIGIN && origin !== FIELD_ORIGIN) bad(403, "Недозволене джерело запиту");
+  if (origin && origin !== env.ROUNDUP_UI_ORIGIN && !FIELD_ORIGINS.has(origin)) bad(403, "Недозволене джерело запиту");
   if (method === "POST" && url.pathname === "/v1/setup") return bootstrap(request, env);
   if (method === "POST" && url.pathname === "/v1/login") return passwordLogin(request,env.DB);
   const db = env.DB, user = await auth(request, db);
@@ -665,10 +665,11 @@ async function route(request, env) {
 }
 export default {
   async fetch(request, env) {
-    const field=request.headers.get("origin")===FIELD_ORIGIN;
+    const requestOrigin=request.headers.get("origin");
+    const field=FIELD_ORIGINS.has(requestOrigin);
     const url=new URL(request.url);
     const fieldPath=/^\/v1\/(login|me|logout|import-visit)$/.test(url.pathname)||/^\/v1\/visits\/[0-9a-f-]+\/photos(?:\/[0-9a-f-]+)?$/i.test(url.pathname);
-    const cors={"access-control-allow-origin":FIELD_ORIGIN,"access-control-allow-methods":"GET, POST, PUT, OPTIONS","access-control-allow-headers":"Authorization, Content-Type","access-control-max-age":"600","vary":"Origin"};
+    const cors={"access-control-allow-origin":requestOrigin || "null","access-control-allow-methods":"GET, POST, PUT, OPTIONS","access-control-allow-headers":"Authorization, Content-Type","access-control-max-age":"600","vary":"Origin"};
     if(field&&request.method==="OPTIONS")return new Response(null,{status:fieldPath?204:403,headers:cors});
     let response;
     try {

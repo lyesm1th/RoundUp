@@ -1,0 +1,53 @@
+name: Deploy RoundUp field journal on Cloudflare Workers
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/deploy-field-worker.yml'
+      - 'field/**'
+      - 'cloudflare/field-worker.jsonc'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: roundup-field-deploy
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate field application and API
+        run: |
+          node --check field/app.js
+          node --check field/sync.js
+          node --check field/sw.js
+          node --test cloudflare/tests/worker.test.mjs
+      - name: Deploy compatible API and static field journal
+        working-directory: cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund --no-package-lock
+          node prepare-deployment.mjs
+          npx wrangler deploy --keep-vars
+          npx wrangler deploy --config field-worker.jsonc
+      - name: Verify public field assets and restricted API CORS
+        run: |
+          set -euo pipefail
+          field='https://roundup-field.moriarty-soa.workers.dev'
+          api='https://roundup-workspace-api.moriarty-soa.workers.dev'
+          curl -fsS --retry 3 "$field/" -o /tmp/field-index.html
+          grep -q 'sync.js' /tmp/field-index.html
+          curl -fsS --retry 3 "$field/sync.js" -o /tmp/field-sync.js
+          grep -q 'import-visit' /tmp/field-sync.js
+          curl -fsS "$api/v1/health"
+          curl -fsS -D /tmp/cors.txt -o /dev/null -X OPTIONS "$api/v1/import-visit" -H "Origin: $field" -H "Access-Control-Request-Method: POST" -H "Access-Control-Request-Headers: authorization,content-type"
+          grep -Fi "access-control-allow-origin: $field" /tmp/cors.txt
+          echo "Field journal and import API verified: $field"
