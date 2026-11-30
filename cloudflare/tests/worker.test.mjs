@@ -21,6 +21,9 @@ function mockDb(user = { id: managerId, display_name: "Олег", role: "manager
         bind(...args) { item.args = args; return item; },
         async first() {
           if (sql.includes("FROM api_tokens")) return user;
+          if (sql.includes("SELECT * FROM user_credentials")) return opts.credential ?? null;
+          if (sql.includes("SELECT id,display_name,role FROM users")) return opts.target ?? null;
+          if (sql.includes("SELECT user_id FROM user_credentials WHERE login")) return opts.loginOwner ?? null;
           if (sql.includes("SELECT o.* FROM objects o WHERE o.id=?")) return opts.visibleObject ?? null;
           if (sql.includes("SELECT can_edit FROM object_access")) return opts.canEdit ?? null;
           if (sql.includes("SELECT id,created_by FROM objects")) return opts.existingObject ?? null;
@@ -148,4 +151,30 @@ test("password bootstrap creates credential and expiring session", async () => {
 test("manager cannot reset another user's password",async()=>{
   const result=await jsonResponse(makeRequest("/v1/users/"+validId+"/password","POST",{login:"director",password:"test-password-123"},bearer),mockDb());
   assert.equal(result.status,403);
+});
+
+test("users can rename their own profile without replacing identity",async()=>{
+  const db=mockDb();
+  const result=await jsonResponse(makeRequest("/v1/me","PATCH",{displayName:"New Manager"},bearer),db);
+  assert.equal(result.status,200);
+  assert.equal(result.body.user.id,managerId);
+  assert.equal(result.body.user.display_name,"New Manager");
+  assert.deepEqual(db.calls.find(x=>x.sql?.startsWith("UPDATE users SET display_name")).args,["New Manager",managerId]);
+});
+test("director may edit a manager profile",async()=>{
+  const db=mockDb({id:validId,display_name:"Director",role:"admin"},{target:{id:managerId,role:"manager"},credential:{login:"oldmanager"}});
+  const result=await jsonResponse(makeRequest("/v1/users/"+managerId+"/profile","PATCH",{displayName:"Renamed manager",login:"newmanager"},bearer),db);
+  assert.equal(result.status,200);
+  assert.equal(result.body.user.login,"newmanager");
+  assert.ok(db.calls.some(x=>x.sql?.startsWith("UPDATE user_credentials SET login")));
+});
+test("manager cannot rename another account",async()=>{
+  const db=mockDb();
+  const result=await jsonResponse(makeRequest("/v1/users/"+validId+"/profile","PATCH",{displayName:"Changed"},bearer),db);
+  assert.equal(result.status,403);
+  assert.ok(!db.calls.some(x=>x.sql?.startsWith("UPDATE users")));
+});
+test("profile name validation rejects blank name",async()=>{
+  const result=await jsonResponse(makeRequest("/v1/me","PATCH",{displayName:" "},bearer),mockDb());
+  assert.equal(result.status,400);
 });

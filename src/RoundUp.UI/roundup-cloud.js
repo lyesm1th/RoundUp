@@ -149,6 +149,7 @@
     panel.append(details);
   }
   async function loadObjects() {
+    if (state.user) state.user = (await api("GET","/v1/me")).user;
     let after = "", combined = [];
     for (let page = 0; page < 10; page++) {
       const data = await api("GET", "/v1/objects" + (after ? "?after=" + encodeURIComponent(after) : ""));
@@ -186,6 +187,7 @@
     controls.append(btn("+ Об'єкт", () => showCreateObject(), "is-primary"));
     const upload = btn("↑ Локальні точки", () => busy(upload, publishLocalPoints));
     controls.append(upload);
+    controls.append(btn("Мій профіль", () => showEditProfile(state.user,true)));
     controls.append(btn("Змінити пароль", showChangePassword));
     if (state.user?.role === "admin") controls.append(btn("Менеджери", showManagers));
     panel.append(controls);
@@ -303,6 +305,34 @@
     }), "is-primary");
     actions.append(create); panel.append(actions);
   }
+  function showEditProfile(u,self) {
+    panel.replaceChildren(); heading(self ? "Мій профіль" : "Редагувати менеджера");
+    const name = field("Ім'я", "Ім'я у спільній базі"); name.input.value = u.display_name || "";
+    name.input.maxLength = 100;
+    panel.append(name.wrapper);
+    const login = field("Логін", "Логін для входу");
+    login.input.value = u.login || ""; login.input.maxLength = 80;
+    const current = field("Поточний пароль (тільки для зміни логіна)","","password");
+    if (u.login) {
+      panel.append(login.wrapper);
+      if (self) panel.append(current.wrapper);
+    } else panel.append(el("p","ru-cloud-muted","Щоб редагувати логін, спочатку налаштуйте пароль."));
+    const save = btn("Зберегти зміни",()=>busy(save,async()=>{
+      const payload = {displayName:name.input.value.trim()};
+      if (u.login) {
+        payload.login=login.input.value.trim();
+        if (!payload.login) throw new Error("Вкажіть логін");
+        if (self) payload.currentPassword=current.input.value;
+      }
+      const result = await api("PATCH",self ? "/v1/me" : "/v1/users/"+u.id+"/profile",payload);
+      current.input.value="";
+      if (self) state.user=result.user;
+      await loadObjects();
+      if (self) renderSignedIn(); else showManagers();
+      notice("Профіль збережено.");
+    }),"is-primary");
+    panel.append(save,btn("← Назад",self ? renderSignedIn : showManagers));
+  }
   function showChangePassword() {
     panel.replaceChildren(); heading("Змінити пароль");
     const login = field("Логін (для переходу зі старого ключа)", "director");
@@ -326,7 +356,7 @@
       const toggle = btn(u.active ? "Заблокувати" : "Розблокувати", () => busy(toggle,async () => {
         await api("PATCH","/v1/users/"+u.id,{active:!u.active}); await loadObjects(); showManagers();
       }));
-      group.append(toggle,btn("Встановити новий пароль",()=>showManagerPassword(u))); panel.append(group);
+      group.append(btn("Редагувати",()=>showEditProfile(u,false)),toggle,btn("Встановити новий пароль",()=>showManagerPassword(u))); panel.append(group);
     }
   }
   function showManagerPassword(u) {
