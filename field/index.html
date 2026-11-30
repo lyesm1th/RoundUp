@@ -1,0 +1,123 @@
+<!DOCTYPE html><html lang="uk"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+  
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0c292c">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Об'їзд">
+  <meta name="description" content="Польовий журнал об'їзду об'єктів: фото, GPS, коментарі та ZIP-звіти.">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
+  <link rel="apple-touch-icon" href="./icons/icon.svg">
+  <link rel="stylesheet" href="./styles.css">
+  <title>ОБ'ЇЗД | Польовий журнал</title>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="masthead">
+      <div class="topbar">
+        <div class="brand">
+          <div class="logo-mark" aria-hidden="true">
+            <svg viewBox="0 0 40 40" fill="none"><path d="M10 30C13 24 26 24 29 17" stroke="#BDEB6B" stroke-width="3" stroke-linecap="round" stroke-dasharray="3 5"></path><path d="M28 5c-6 0-10 4.2-10 9.6 0 7 10 16.4 10 16.4s10-9.4 10-16.4C38 9.2 34 5 28 5Z" fill="#BDEB6B"></path><circle cx="28" cy="14.5" r="3.4" fill="#0c292c"></circle></svg>
+          </div>
+          <div><strong>ОБ'ЇЗД</strong><span>польовий журнал</span></div>
+        </div>
+        <span id="networkStatus" class="net-chip"><span class="net-dot"></span> На зв’язку</span>
+      </div>
+      <div class="hero-content">
+        <p class="eyebrow">РОБОЧИЙ МАРШРУТ <span class="eyebrow-line"></span> <span id="todayLabel">30.11.2026</span></p>
+        <h1>Кожен об'єкт.<br><em>На своєму місці.</em></h1>
+        <p class="hero-desc">Знімай, фіксуй координати, рухайся далі. Усі точки зберуться в один звіт.</p>
+        <label for="routeName" class="route-name-label">Назва об'їзду</label>
+        <div class="name-input-wrap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m5 19 14-14M8 5h11v11"></path><path d="M5 5v14h14" opacity=".4"></path></svg>
+          <input id="routeName" type="text" maxlength="100" placeholder="Наприклад: Об'їзд південного району" autocomplete="off">
+        </div>
+        <div class="hero-stats">
+          <div><strong id="statObjects">00</strong><span>об'єктів</span></div>
+          <div class="stat-separator"></div>
+          <div><strong id="statPhotos">00</strong><span>фото</span></div>
+          <div class="stat-separator"></div>
+          <div><strong id="statCoords">00</strong><span>GPS-точок</span></div>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section class="panel ru-field-account" id="roundupAccount" aria-label="Спільна база RoundUp"></section>
+      <section class="capture-section" id="captureSection" aria-labelledby="captureTitle">
+        <div class="section-heading">
+          <div><div class="section-overline">НОВА ЗУПИНКА <span id="objectOrdinal">01 / 100</span></div><h2 id="captureTitle">Зафіксувати об'єкт</h2></div>
+          <span class="step-mark">01</span>
+        </div>
+
+        <div class="panel photo-panel">
+          <div class="panel-label"><span class="tiny-indicator"></span> ФОТО ОБ'ЄКТА <span class="subtle">до 3 фото</span></div>
+          <div id="photoEmpty" class="photo-empty">
+            <div class="camera-glyph" aria-hidden="true"><svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M8 13h7l3-4h9l3 4h3a3 3 0 0 1 3 3v15a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3V16a3 3 0 0 1 3-3Z"></path><circle cx="21" cy="23" r="7"></circle><circle cx="31" cy="17" r="1" fill="currentColor"></circle></svg></div>
+            <strong>Фото ще немає</strong><span>Сфотографуй об'єкт або вибери з галереї</span>
+          </div>
+          <div id="photoGrid" class="photo-grid" aria-label="Фотографії об'єкта"></div>
+          <div class="photo-actions">
+            <button class="btn btn-dark" type="button" id="takePhotoBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 8h4l2-3h6l2 3h4v12H3Z"></path><circle cx="12" cy="14" r="3.5"></circle></svg> Зробити фото</button>
+            <button class="btn btn-soft" type="button" id="galleryBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><circle cx="9" cy="10" r="2"></circle><path d="m3 18 6-6 4 4 3-3 5 5"></path></svg> Галерея</button>
+          </div>
+          <input id="cameraInput" type="file" accept="image/*" capture="environment" class="visually-hidden">
+          <input id="galleryInput" type="file" accept="image/*" multiple="" class="visually-hidden">
+        </div>
+
+        <div class="panel gps-panel">
+          <div class="panel-label"><span class="tiny-indicator"></span> ГЕОМІТКА <span class="required-label">ОБОВ'ЯЗКОВО</span></div>
+          <div class="gps-main">
+            <div class="gps-marker" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-7.5 8-13A8 8 0 0 0 4 9c0 5.5 8 13 8 13Z"></path><circle cx="12" cy="9" r="2.7"></circle></svg></div>
+            <div class="gps-text"><strong id="gpsHeading">Координати не отримано</strong><span id="gpsDetails">Натисни «Визначити GPS»</span></div>
+            <button type="button" id="geoBtn" class="geo-button" aria-label="Визначити GPS" title="Оновити GPS"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="7"></circle><path d="M12 2v5M12 17v5M2 12h5M17 12h5"></path></svg></button>
+          </div>
+          <div class="gps-bottom"><span id="gpsAge">Координати мають бути актуальними</span><button id="manualGpsToggle" class="text-button" type="button">Ввести вручну</button></div>
+          <div id="manualGpsForm" class="manual-gps hidden">
+            <div class="manual-fields"><label>Широта (lat)<input id="manualLat" inputmode="decimal" placeholder="49.839684"></label><label>Довгота (lng)<input id="manualLon" inputmode="decimal" placeholder="24.029717"></label></div>
+            <button id="saveManualGps" type="button" class="btn btn-soft full">Зберегти координати</button>
+          </div>
+        </div>
+
+        <div class="panel details-panel">
+          <div class="panel-label"><span class="tiny-indicator"></span> ДЕТАЛІ <span class="subtle">за бажанням</span></div>
+          <label class="field-label" for="objectTitle">Назва або адреса об'єкта</label>
+          <input id="objectTitle" type="text" maxlength="160" placeholder="Наприклад: вул. Шевченка, 12">
+          <label class="field-label" for="objectComment">Коментар</label>
+          <textarea id="objectComment" rows="3" maxlength="2500" placeholder="Стан об'єкта, особливості, що потрібно перевірити…"></textarea>
+        </div>
+
+        <div id="formAlert" class="inline-alert hidden" role="alert"></div>
+        <button id="addObjectBtn" class="btn btn-add full" type="button"><span class="large-plus">+</span> Додати об’єкт до об’їзду <span class="btn-arrow">↗</span></button>
+        <button id="cancelEditBtn" class="text-button cancel-edit hidden" type="button">Скасувати редагування</button>
+        <p class="form-hint">Дані зберігаються на цьому пристрої, навіть без інтернету.</p>
+      </section>
+
+      <section class="objects-section" aria-labelledby="listTitle">
+        <div class="section-heading list-heading"><div><div class="section-overline">ВАШ МАРШРУТ</div><h2 id="listTitle">Зібрані об'єкти <span id="listCount" class="count-pill">0</span></h2></div><span class="step-mark">02</span></div>
+        <div id="emptyList" class="list-empty"><div class="empty-route-icon">◎ <span>···</span> ◉</div><strong>Маршрут поки порожній</strong><span>Додані об'єкти з'являться тут, один за одним.</span></div>
+        <div id="objectsList" class="objects-list"></div>
+      </section>
+
+      <section id="reportCard" class="report-card hidden" aria-live="polite">
+        <div class="report-check">✓</div><div class="report-summary"><strong>Звіт сформовано!</strong><p id="reportInfo">Архів готовий до надсилання.</p><button id="newRouteBtn" class="text-button new-route" type="button">Почати новий об’їзд</button></div>
+      </section>
+    </main>
+
+    <footer class="action-footer">
+      <div class="footer-content">
+        <div class="footer-caption"><span><span class="footer-live"></span> <strong id="footerCount">0 / 100</strong> об'єктів у звіті</span><span id="saveStatus">Автозбереження увімкнено</span></div>
+        <button id="generateBtn" type="button" class="btn btn-generate full" disabled=""><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3v12m0 0 5-5m-5 5-5-5M4 17v4h16v-4"></path></svg> Сформувати звіт <span class="btn-arrow">↗</span></button>
+        <div id="exportActions" class="export-actions hidden"><button id="shareBtn" type="button" class="btn btn-share"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="18" cy="5" r="3"></circle><circle cx="6" cy="12" r="3"></circle><circle cx="18" cy="19" r="3"></circle><path d="m8.6 10.5 6.7-4m-6.7 9 6.7 4"></path></svg> Поділитися</button><button id="downloadBtn" type="button" class="btn btn-outline">Завантажити ZIP</button></div>
+      </div>
+    </footer>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="./storage.js" defer=""></script>
+  <script src="./zip.js" defer=""></script>
+  <script src="./sync.js" defer=""></script>
+  <script src="./app.js" defer=""></script>
+
+
+</body></html>

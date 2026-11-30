@@ -1,0 +1,19 @@
+{
+  "name": "ОБ'ЇЗД — польовий журнал",
+  "short_name": "ОБ'ЇЗД",
+  "description": "Фото та GPS-координати об'єктів, один ZIP-звіт для всього маршруту",
+  "lang": "uk",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f7f9f5",
+  "theme_color": "#0c292c",
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
