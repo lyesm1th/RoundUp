@@ -24,6 +24,14 @@ internal sealed class WorkspaceBridge
     private static bool _sessionInitialized;
     private static bool _localOnly;
 
+    internal static bool HasStartupSession => _sessionInitialized;
+    internal static void SetStartupSession(string? token)
+    {
+        _token = IsToken(token) ? token : null;
+        _localOnly = _token is null;
+        _sessionInitialized = true;
+    }
+
     internal static void CaptureLauncherSession()
     {
         var token = Environment.GetEnvironmentVariable("ROUNDUP_SESSION_TOKEN");
